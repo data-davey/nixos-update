@@ -27,7 +27,10 @@ pub struct Cli {
     /// Activate without committing; also disables pushing
     #[arg(long = "no-commit")]
     pub no_commit: bool,
-    /// Activate and commit locally without pushing
+    /// Push the verified commit to a supported local bare upstream
+    #[arg(long, conflicts_with_all = ["no_commit", "no_push"])]
+    pub push: bool,
+    /// Activate and commit locally without pushing (the default)
     #[arg(long = "no-push")]
     pub no_push: bool,
     /// Resume a recorded interrupted transaction
@@ -63,9 +66,11 @@ impl Cli {
         if matches!(
             self.mode(),
             Mode::Check | Mode::DryRun | Mode::BuildOnly | Mode::Resume
-        ) && (self.no_commit || self.no_push)
+        ) && (self.no_commit || self.no_push || self.push)
         {
-            return Err("--no-commit and --no-push apply only to the normal update mode".into());
+            return Err(
+                "--no-commit, --no-push and --push apply only to the normal update mode".into(),
+            );
         }
         if self.mode() == Mode::Resume && !self.inputs.is_empty() {
             return Err("--input has no effect with --resume".into());
@@ -92,7 +97,7 @@ impl Cli {
     }
 
     pub fn pushes(&self) -> bool {
-        !self.no_push && !self.no_commit && self.mode() == Mode::Update
+        self.push && !self.no_push && !self.no_commit && self.mode() == Mode::Update
     }
 }
 
@@ -106,7 +111,26 @@ mod tests {
         let cli = Cli::try_parse_from(["nixos-update"]).unwrap();
         assert_eq!(cli.mode(), Mode::Update);
         assert_eq!(cli.flake.to_string_lossy(), "/etc/nixos");
+        assert!(!cli.pushes());
+    }
+
+    #[test]
+    fn push_requires_explicit_opt_in() {
+        let cli = Cli::try_parse_from(["nixos-update", "--push"]).unwrap();
+        assert!(cli.validate().is_ok());
         assert!(cli.pushes());
+
+        let cli = Cli::try_parse_from(["nixos-update", "--no-push"]).unwrap();
+        assert!(cli.validate().is_ok());
+        assert!(!cli.pushes());
+
+        for flag in ["--no-commit", "--no-push"] {
+            assert!(Cli::try_parse_from(["nixos-update", "--push", flag]).is_err());
+        }
+        for mode in ["--check", "--dry-run", "--build-only", "--resume"] {
+            let cli = Cli::try_parse_from(["nixos-update", "--push", mode]).unwrap();
+            assert!(cli.validate().is_err());
+        }
     }
 
     #[test]

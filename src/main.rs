@@ -214,7 +214,7 @@ fn run(cli: Cli) -> i32 {
                 }
             };
             println!(
-                "Plan: build and activate {}#{host}; commit flake.lock; push configured upstream",
+                "Plan: build and activate {}#{host}; commit flake.lock locally; no push",
                 state.root.display()
             );
             0

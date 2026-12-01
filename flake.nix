@@ -144,7 +144,7 @@
                     su - updater -c "git -C /home/updater/input-work push -q origin main"
                   fi
                   BASE_COMMIT=$(su - updater -c "git -C /home/updater/target rev-parse HEAD")
-                  if su - updater -c "exec env PATH=/home/updater/interrupt-bin:\$PATH NIXOS_UPDATE_VM_INTERRUPT_PHASE=$phase nixos-update --flake /home/updater/target --host vm"; then
+                  if su - updater -c "exec env PATH=/home/updater/interrupt-bin:\$PATH NIXOS_UPDATE_VM_INTERRUPT_PHASE=$phase nixos-update --flake /home/updater/target --host vm --push"; then
                     echo "expected the disposable updater to be interrupted at $phase" >&2
                     exit 1
                   else
