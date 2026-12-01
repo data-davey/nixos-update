@@ -11,8 +11,9 @@ optionally pushes an explicit refspec. `--no-commit` and `--no-push` are
 supported. The journal and lock backups live under the user-private state
 directory, keyed by canonical repository path.
 
-The Nix development shell and Rust toolchain pin are already present. Continue
-from the current files; do not recreate or discard application work.
+The Nix development shell and Rust toolchain pin are already present. The
+latest committed change configures the Gitea checks job for the maintainer's
+Raspberry Pi runner labels. The worktree is clean at the time of this update.
 
 ## Verification performed
 
@@ -85,20 +86,40 @@ from the current files; do not recreate or discard application work.
   maintainer's `raspi`, `arm64`, `linux-arm64` runner. That host needs Nix flakes,
   rustup, and Git. Its optional VM job is x86_64-only and targets a separate
   runner labeled `nix`, `x86_64`, and `qemu`. The workflow has not yet run on
-  the maintainer's Gitea instance. Gitea Actions must be enabled there. It does
-  not use GitHub Actions runners.
+  the maintainer's Gitea instance; the maintainer is waiting for the runner.
+  Gitea Actions must be enabled there. It does not use GitHub Actions runners.
 - `.github/workflows/ci.yml` provides the matching workflow for a future GitHub
   repository, using GitHub-hosted Ubuntu runners and the pinned checkout/Nix
   installer actions. Its VM test is also opt-in. Neither provider's workflow
   has been run remotely yet.
 - `Cargo.toml` declares `GPL-3.0-or-later`; `COPYING` contains the complete GPLv3
   text. The README identifies the license and points to the full text.
-- The worktree contains uncommitted application changes. Preserve them.
+- The Gitea workflow's checks job requires all three configured runner labels.
+  The optional VM job requires a separate x86_64/QEMU-capable runner; the
+  current Raspberry Pi runner cannot satisfy that job's labels or architecture.
+- Local x86_64 package, test, and disposable VM verification is recorded above.
+  Native aarch64 package build and test execution remain unverified locally;
+  the Raspberry Pi runner is intended to provide that verification.
+- No real update has been run against the maintainer's NixOS configuration.
+  Keep development integration tests confined to disposable NixOS guests.
 
-## Next implementation steps
+## Outstanding work
 
-1. Continue closing the listed recovery fault-injection gaps. Do not run a real
-   host update as a development test.
+1. Obtain and review the first Gitea checks run on the Raspberry Pi runner.
+   Resolve any failures from its job logs, then update this note with the
+   observed result. Until then, remote ARM CI is pending, not passed.
+2. If desired, configure a separate x86_64 runner with Nix and QEMU support to
+   run the opt-in `nixos-vm` workflow job. The disposable VM integration test
+   has already passed locally, so this is additional CI coverage.
+3. Run the GitHub workflow only after the planned move to GitHub; it is present
+   for that future use and has not been remotely validated.
+4. Retain the documented fail-closed recovery limits: ambiguous activation or
+   an unobserved commit outcome require manual inspection. Do not retry an
+   uncertain side effect automatically or run a real host update as a test.
+
+No other known implementation blocker is recorded. Revisit the acceptance
+criteria in `SPEC.md` if the runner logs expose a new issue or if behavior
+changes.
 
 ## Upstream references
 

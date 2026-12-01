@@ -14,28 +14,36 @@ on:
 permissions:
   contents: read
 
+env:
+  NIX_CONFIG: |
+    experimental-features = nix-command flakes
+
 jobs:
   checks:
-    # All labels must be present on the Raspberry Pi Gitea Runner.
-    runs-on: [raspi, arm64, linux-arm64]
+    runs-on: nix-arm64
     steps:
       - uses: https://github.com/taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+
       - name: Format
         run: nix develop --command cargo fmt --check
+
       - name: Test
         run: nix develop --command cargo test --locked
+
       - name: Clippy
         run: nix develop --command cargo clippy --all-targets --locked -- -D warnings
+
       - name: Evaluate flake outputs
         run: nix flake check --no-build --all-systems
+
       - name: Build package
         run: nix build --no-link .#
 
   nixos-vm:
     if: github.event_name == 'workflow_dispatch' && inputs.run_vm_test
-    # The current VM test is x86_64-only and needs a separate QEMU-capable runner.
     runs-on: [nix, x86_64, qemu]
     steps:
       - uses: https://github.com/taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+
       - name: Run disposable NixOS integration test
         run: nix build --no-link .#nixos-vm-test
