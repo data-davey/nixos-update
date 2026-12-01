@@ -1,4 +1,10 @@
-use std::{ffi::OsString, io, path::PathBuf, process::Command};
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+    thread,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -38,6 +44,14 @@ pub struct CommandOutput {
 
 pub trait CommandRunner {
     fn run(&self, spec: &CommandSpec) -> io::Result<CommandOutput>;
+
+    fn run_streamed(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
+        self.run(spec)
+    }
+
+    fn run_interactive(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
+        self.run(spec)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -55,6 +69,69 @@ impl CommandRunner for SystemRunner {
             code: output.status.code(),
             stdout: output.stdout,
             stderr: output.stderr,
+        })
+    }
+
+    fn run_streamed(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
+        let mut command = Command::new(&spec.program);
+        command
+            .args(&spec.args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(cwd) = &spec.cwd {
+            command.current_dir(cwd);
+        }
+        let mut child = command.spawn()?;
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let stdout_thread = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let stderr_thread = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                let count = stderr.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                io::stderr().write_all(&buffer[..count])?;
+                io::stderr().flush()?;
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            Ok::<_, io::Error>(bytes)
+        });
+        let status = child.wait()?;
+        let stdout = stdout_thread
+            .join()
+            .map_err(|_| io::Error::other("stdout reader panicked"))??;
+        let stderr = stderr_thread
+            .join()
+            .map_err(|_| io::Error::other("stderr reader panicked"))??;
+        Ok(CommandOutput {
+            code: status.code(),
+            stdout,
+            stderr,
+        })
+    }
+
+    fn run_interactive(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
+        let mut command = Command::new(&spec.program);
+        command
+            .args(&spec.args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        if let Some(cwd) = &spec.cwd {
+            command.current_dir(cwd);
+        }
+        let status = command.status()?;
+        Ok(CommandOutput {
+            code: status.code(),
+            stdout: vec![],
+            stderr: vec![],
         })
     }
 }

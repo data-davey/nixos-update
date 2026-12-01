@@ -39,10 +39,34 @@ cargo clippy --all-targets --locked -- -D warnings
 To use a different local compiler without changing the project pin, install
 that toolchain and invoke it explicitly with `cargo +<version>`.
 
+### Build the application with Nix
+
+The flake exports the CLI as its default package and app:
+
+```sh
+nix build .#
+nix run .# -- --help
+```
+
+Git-backed flakes include tracked files in their source snapshot. Track new
+source files before using the Nix package output; ordinary Cargo commands use
+the working tree directly.
+
 ## Project status
 
-The current implementation includes the CLI contract, Git preflight, candidate
-lock generation, and `--check`/`--dry-run`. Build, activation, commit, push,
-recovery, packaging, and NixOS VM integration are not implemented yet. No
-development command in this README activates or modifies a host NixOS
-configuration.
+The implementation includes Git preflight and upstream comparison, candidate
+lock generation and graph diffs, isolated candidate builds, and a journaled
+update path that activates the exact built closure, verifies system symlinks,
+and commits/pushes only `flake.lock`. `--build-only`, `--no-commit`, and
+`--no-push` are implemented. `--resume` supports a pending or interrupted push
+after the local commit. It verifies the local commit, active closure,
+configured remote URL, and remote tip; it retries only the explicit push and
+never rebuilds or recommits. Other interrupted phases remain fail-closed and
+require manual reconciliation using `IMPLEMENTATION_NOTES.md`.
+
+Mocked workflow tests use temporary repositories, closures, and system-profile
+symlinks. They do not change the host NixOS configuration. Alternate-lock
+build behavior has been checked against the installed Nix CLI documentation,
+but the complete NixOS workflow has not been demonstrated in a disposable VM.
+The flake currently provides a development shell; reproducible package output,
+CI, and VM integration remain to be added.

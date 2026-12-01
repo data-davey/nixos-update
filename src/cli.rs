@@ -76,7 +76,11 @@ impl Cli {
             }
         }
         if let Some(host) = &self.host {
-            if host.is_empty() || host.starts_with('-') || host.contains('#') || host.contains('/')
+            if host.is_empty()
+                || host.contains('#')
+                || !host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
             {
                 return Err(format!("invalid host name: {host:?}"));
             }

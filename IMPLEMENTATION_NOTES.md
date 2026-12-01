@@ -1,74 +1,87 @@
 # Implementation notes
 
-## Current milestone
+## Current state
 
-The CLI contract, argv-based command runner, private per-repository advisory
-lock, Git preflight, temporary candidate lock generation, and lock graph diff
-are implemented. `--check` and `--dry-run` use candidate resolution. The normal
-update and build-only workflows stop before touching the live lock or running
-a build. No activation command has been run.
+The project now has its CLI contract, command runner, Git preflight and
+revalidation, semantic lock graph diff, private candidate resolution, build
+only mode, and a journaled normal update workflow. A normal update installs a
+candidate `flake.lock`, builds the exact selected system closure, activates it
+through sudo, verifies both system symlinks, then commits only the lock and
+optionally pushes an explicit refspec. `--no-commit` and `--no-push` are
+supported. The journal and lock backups live under the user-private state
+directory, keyed by canonical repository path.
 
-## Development environment milestone
+The Nix development shell and Rust toolchain pin are already present. Continue
+from the current files; do not recreate or discard application work.
 
-- Added a default `devShells.<system>.default` in `flake.nix` for `x86_64-linux`
-  and `aarch64-linux`. It provides rustup, Git, and the Nix C compiler/linker
-  toolchain. Current Cargo dependencies require no additional native libraries.
-- `flake.lock` pins nixpkgs revision
-  `e713fda5ec9fad59317d86214b1ee646a11896ea` from `nixos-unstable`.
-- `rust-toolchain.toml` pins Rust `1.100.1` with `clippy` and `rustfmt`.
-- `README.md` documents Nix-shell and conventional Cargo/rustup workflows.
-- Verified with `nix flake check --no-build --all-systems`,
-  `nix develop --command sh -c 'rustup show active-toolchain && git --version && cc --version'`,
-  `cargo fmt --check`, `cargo test --locked --offline`, and
-  `cargo clippy --all-targets --locked --offline -- -D warnings`. The shell
-  smoke check installed and selected the pinned Rust toolchain. No NixOS
-  configuration was read for activation or modified.
+## Verification performed
 
-## Restart / continuation point
+- The installed Nix 2.34.9 docs and local `nixos-rebuild --help` were checked
+  before selecting the candidate build route. `nix build` accepts
+  `--reference-lock-file`, `--no-update-lock-file`, `--no-write-lock-file`,
+  `--no-link`, and `--print-out-paths`; NixOS rebuild accepts `--store-path`
+  for activating an already-built closure. This avoids a second evaluation at
+  activation. The local rebuild tool is the newer NixOS rebuild interface, so
+  the implementation does not depend on `nixos-rebuild --no-link`.
+- Git upstream identity is read from `branch.<name>.remote` and
+  `branch.<name>.merge`, rather than parsing `remote/branch`; a temporary bare
+  remote test covers remote names containing `/`.
+- `cargo fmt --check`, `cargo test --locked --offline`, and
+  `cargo clippy --all-targets --locked --offline -- -D warnings` pass. The
+  suite now has 23 tests, including temporary-remote commit/push, push retry
+  without rebuild/recommit, and activation/commit failure injection. No host
+  activation or host configuration mutation was performed.
+- `nix eval --raw --no-update-lock-file --no-write-lock-file
+  .#packages.x86_64-linux.default.drvPath` successfully evaluates the new
+  package output. A build was not run because `src/transaction.rs` and
+  `src/workflow.rs` are untracked and, as confirmed by `nix flake metadata`, are
+  absent from the Git flake source snapshot. The Nix package build requires
+  new source files to be tracked; conventional Cargo builds include them from
+  the working tree.
+- `nix flake check --no-build --all-systems --no-update-lock-file
+  --no-write-lock-file .` passes and evaluates package, app, check, and dev
+  shell outputs for both declared Linux systems. This is an evaluation only,
+  not evidence that the Rust package builds on either system.
 
-Continue application work from the current implementation; do not recreate or
-discard the development shell or existing Rust modules. The next substantive
-work is the transaction journal and safe phase-boundary revalidation, followed
-by candidate lock installation, locked build, activation and verification,
-commit/push, and recovery. Build-only must fail closed unless an isolated
-snapshot can preserve Git flake semantics. Add fault-injection tests while
-implementing; do not run an activation against the host.
+## Known gaps and limitations
 
-The working tree is intentionally not clean. `flake.nix` and `flake.lock` are
-staged so Nix can resolve the flake. The application files, `Cargo.lock`,
-`rust-toolchain.toml`, README and these notes are not committed; preserve these
-changes when continuing.
+- `--resume` currently handles only a pending/interrupted push. It verifies
+  the local commit and clean worktree, active closure, unchanged remote URL,
+  and remote tip. It recognizes an already completed push and retries only if
+  the remote still points to the original HEAD. Other recovery phases are
+  intentionally rejected and require manual reconciliation.
+- Workflow tests cover build failure restoration, `--no-commit` activation,
+  and successful commit/push. Add fault injection around activation, commit,
+  and push failures.
+- The build command and `--store-path` behavior are supported by upstream
+  documentation and local help, but have not yet been exercised against an
+  actual project NixOS configuration. A disposable-VM integration test remains
+  required by the spec.
+- The flake now exports a default package/app and a package check alongside the
+  development shell. A Nix package build has not yet been verified; CI and the
+  NixOS VM test remain outstanding.
+- The selected project license is `GPL-3.0-or-later`; add the full license
+  text before release.
+- The worktree contains uncommitted application changes. Preserve them.
 
-## Verified upstream behavior
+## Next implementation steps
 
-- The installed-version Nix 2.34.9 reference documents `nix flake update
-  [inputs…]`, including selective positional input names and
-  `--output-lock-file PATH`:
-  <https://nix.dev/manual/nix/2.34/command-ref/new-cli/nix3-flake-update>.
-- Nix’s common flake options document `--no-update-lock-file` and
-  `--no-write-lock-file`:
-  <https://nix.dev/manual/nix/2.34/command-ref/new-cli/nix3-eval>.
-- The NixOS Wiki documents `nixos-rebuild switch --flake PATH#HOST` and its
-  build, profile-generation, and activation sequence:
-  <https://wiki.nixos.org/wiki/Nixos-rebuild>.
-- The local installed Nix reports version 2.34.9. No update, build, or
-  activation command has been invoked against the user’s configuration.
+1. Rerun format, test, and Clippy checks after the current edits.
+2. Add interruption reconciliation for activation and commit phases, plus
+   failure injection for those phases. Never retry a side effect until
+   observed state proves it is pending.
+3. Build the Nix package after the new source modules are tracked; add CI while
+   keeping rustup as the shell's Rust manager and preserving Cargo usage.
+4. Add opt-in disposable NixOS VM coverage. Do not run a real host update as a
+   development test.
 
-## Unverified behavior and limitations
+## Upstream references
 
-- Alternate lock-file behavior, locked builds, exact built-closure activation,
-  and system profile verification still need command-level tests against the
-  supported Nix versions. The CLI intentionally does not claim these work yet.
-- NixOS VM integration has not been run; no VM test infrastructure is present
-  in this initial repository.
-- Git upstream parsing currently expects the usual `remote/branch` spelling;
-  unusual remote names containing `/` need explicit support or rejection
-  before push is implemented.
-- The package metadata declares `GPL-3.0-or-later` as selected by the
-  maintainer. A corresponding full license text has not yet been added.
-- `nix flake check` evaluated both declared Linux dev shells, and `nix develop`
-  built the x86_64 shell. The aarch64 shell was evaluated but not built on this
-  host.
-- Later milestones must add safe lock installation, exact build and activation,
-  commit/push, journal recovery, packaging, and integration tests before the
-  project is usable.
+- Nix 2.34 `nix flake update` and `--output-lock-file`:
+  <https://nix.dev/manual/nix/2.34/command-ref/new-cli/nix3-flake-update>
+- Nix common evaluation/lock options:
+  <https://nix.dev/manual/nix/2.34/command-ref/new-cli/nix3-eval>
+- NixOS rebuild reference and `--store-path`:
+  <https://nixos.org/manual/nixpkgs/unstable/#sec-nixos-rebuild>
+- NixOS rebuild overview:
+  <https://wiki.nixos.org/wiki/Nixos-rebuild>
