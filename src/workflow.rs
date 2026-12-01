@@ -1011,16 +1011,26 @@ fn open_lock(path: &Path) -> io::Result<(File, Vec<u8>)> {
 fn inspect_lock(mut file: File) -> io::Result<(File, Vec<u8>)> {
     use std::os::fd::AsRawFd;
     let metadata = file.metadata()?;
-    // A null buffer with length zero queries the size without reading xattr names.
-    let attributes = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
     if !metadata.is_file()
         || metadata.nlink() != 1
         || metadata.mode() & 0o7000 != 0
         || metadata.uid() != unsafe { libc::geteuid() }
-        || attributes != 0
     {
         return Err(io::Error::other(
-            "unsupported flake.lock type, ownership or metadata",
+            "unsupported flake.lock type, ownership, link count or mode",
+        ));
+    }
+    // A null buffer with length zero queries the size without reading xattr names.
+    let attributes = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
+    if attributes < 0 {
+        return Err(io::Error::other(format!(
+            "could not inspect flake.lock extended attributes: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if attributes > 0 {
+        return Err(io::Error::other(
+            "flake.lock has extended attributes or an ACL",
         ));
     }
     let mut bytes = Vec::new();
@@ -1192,8 +1202,27 @@ mod tests {
         std::os::unix::fs::symlink(from, to)
     }
 
+    fn lock_fixture_directory() -> tempfile::TempDir {
+        use std::os::fd::AsRawFd;
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = File::open(directory.path()).unwrap();
+        // These fixtures model ordinary locks. An inherited default ACL would
+        // put extended attributes on newly created lock files and backups.
+        if unsafe { libc::fremovexattr(file.as_raw_fd(), c"system.posix_acl_default".as_ptr()) }
+            != 0
+        {
+            let error = io::Error::last_os_error();
+            assert!(
+                matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)),
+                "could not clear the default ACL from the workflow fixture: {error}"
+            );
+        }
+        directory
+    }
+
     fn setup(fail_build: bool) -> Setup {
-        let repo = tempfile::tempdir().unwrap();
+        let repo = lock_fixture_directory();
         let run_git = |args: &[&str]| {
             let output = crate::command::test_git_command()
                 .args(args)
@@ -1218,7 +1247,7 @@ mod tests {
 
         let state = preflight(&SystemRunner, repo.path(), true, false).unwrap();
         let baseline = git::safety_snapshot(&SystemRunner, &state.root).unwrap();
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = lock_fixture_directory();
         let system = tempfile::tempdir().unwrap();
         let system_root = fs::canonicalize(system.path()).unwrap();
         let original_closure = system_root.join("old-system");
@@ -2034,9 +2063,43 @@ mod tests {
     }
 
     #[test]
+    fn lock_inspection_rejects_extended_attributes_and_preserves_bytes() {
+        use std::os::fd::AsRawFd;
+
+        let directory = lock_fixture_directory();
+        let lock = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        fs::write(lock.path(), b"original lock").unwrap();
+        assert!(open_lock(lock.path()).is_ok());
+        let attribute = b"fixture metadata";
+        let result = unsafe {
+            libc::fsetxattr(
+                lock.as_file().as_raw_fd(),
+                c"user.nixos-update-fixture".as_ptr(),
+                attribute.as_ptr().cast(),
+                attribute.len(),
+                0,
+            )
+        };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EOPNOTSUPP) {
+                eprintln!("fixture filesystem does not support user extended attributes");
+                return;
+            }
+            panic!("could not set the fixture extended attribute: {error}");
+        }
+        let error = open_lock(lock.path()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "flake.lock has extended attributes or an ACL"
+        );
+        assert_eq!(fs::read(lock.path()).unwrap(), b"original lock");
+    }
+
+    #[test]
     fn lock_exchange_rejects_third_version_and_keeps_both_files() {
-        let repo = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
+        let repo = lock_fixture_directory();
+        let state = lock_fixture_directory();
         let live = repo.path().join("flake.lock");
         let staged = state.path().join("displaced.lock");
         fs::write(&live, b"original").unwrap();

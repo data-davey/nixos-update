@@ -152,7 +152,16 @@ now canonicalises `TMPDIR`, and the workflow fixtures use canonical system
 paths and a fixture-owned boot ID. The push-retry assertion reports the
 original workflow error if it fails before creating the journal. The full
 suite passed locally with a symlinked `TMPDIR`, and the x86_64 Nix package
-build passed. Confirmation on the remote runner is pending.
+build passed.
+
+A later native package run failed with the same 16 workflow tests. A local
+run with an inherited default ACL on `TMPDIR` reproduced that exact failure
+set and the push-retry exit status of 9. The workflow fixtures now clear the
+default ACL only on the temporary checkout and state directories they create.
+The production lock check still rejects extended attributes and ACLs, with a
+local regression that verifies the original bytes remain intact on a
+filesystem with writable user extended attributes. Both CI package
+steps stream builder logs so the primary failure is visible in future runs.
 
 The maintainer confirmed GPLv3 as the project licence. The specification
 records that decision using the existing `GPL-3.0-or-later` designation in

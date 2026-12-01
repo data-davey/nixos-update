@@ -66,7 +66,7 @@ jobs:
         run: nix develop --command with-clean-git-env cargo test --locked nix::tests -- --ignored
 
       - name: Build package
-        run: nix build --no-link .#
+        run: nix build -L --no-link .#
 
   nixos-vm:
     if: github.event_name == 'workflow_dispatch' && inputs.run_vm_test
