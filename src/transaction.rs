@@ -287,6 +287,7 @@ fn allowed(from: Phase, to: Phase) -> bool {
         (from, to),
         (Prepared, LockInstallStarted)
             | (Prepared, BuildStarted)
+            | (Prepared, RestoreStarted)
             | (LockInstallStarted, LockInstalled)
             | (LockInstalled, BuildStarted)
             | (LockInstallStarted, RestoreStarted)

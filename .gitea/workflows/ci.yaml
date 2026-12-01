@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_vm_test:
+        description: Run the opt-in NixOS QEMU integration test
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    # Register a Gitea Runner with a `nix` host label and Nix with flakes enabled.
+    runs-on: nix
+    steps:
+      - uses: builtin:checkout
+      - name: Format
+        run: nix develop --command cargo fmt --check
+      - name: Test
+        run: nix develop --command cargo test --locked
+      - name: Clippy
+        run: nix develop --command cargo clippy --all-targets --locked -- -D warnings
+      - name: Evaluate flake outputs
+        run: nix flake check --no-build --all-systems
+      - name: Build package
+        run: nix build --no-link .#
+
+  nixos-vm:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_vm_test
+    # This runner must also have the resources needed by the QEMU VM test.
+    runs-on: nix
+    steps:
+      - uses: builtin:checkout
+      - name: Run disposable NixOS integration test
+        run: nix build --no-link .#nixos-vm-test

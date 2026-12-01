@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
@@ -328,6 +328,329 @@ pub fn run_update<R: CommandRunner>(
     ))
 }
 
+pub fn resume<R: CommandRunner>(
+    runner: &R,
+    store: &JournalStore,
+    state: &GitState,
+    system_paths: &SystemPaths,
+) -> Result<String, WorkflowError> {
+    let mut journal = store.load()?;
+    if journal.repository != state.root {
+        return Err(WorkflowError::Recovery(
+            "journal belongs to a different repository".into(),
+        ));
+    }
+    let phase = if journal.phase == Phase::RecoveryRequired {
+        let interrupted = journal.recovery_from.ok_or_else(|| {
+            WorkflowError::Recovery("journal has no recorded interrupted phase".into())
+        })?;
+        if !matches!(
+            interrupted,
+            Phase::Built
+                | Phase::Prepared
+                | Phase::LockInstallStarted
+                | Phase::LockInstalled
+                | Phase::BuildStarted
+                | Phase::RestoreStarted
+                | Phase::ActivationStarted
+                | Phase::Activated
+                | Phase::CommitStarted
+                | Phase::Committed
+                | Phase::PushStarted
+                | Phase::Pushed
+        ) {
+            return Err(WorkflowError::Recovery(format!(
+                "automatic resume is not supported for interrupted phase {interrupted:?}"
+            )));
+        }
+        store.resume_phase(&mut journal)?
+    } else {
+        journal.phase
+    };
+
+    match phase {
+        Phase::Prepared
+        | Phase::LockInstallStarted
+        | Phase::LockInstalled
+        | Phase::BuildStarted
+        | Phase::RestoreStarted => {
+            restore_interrupted_pre_activation(runner, store, &mut journal, state)
+        }
+        Phase::Built => {
+            activate_recorded_closure(runner, store, &mut journal, system_paths)?;
+            finish_activated(runner, store, &mut journal, state, system_paths)
+        }
+        Phase::ActivationStarted => {
+            let closure = recorded_closure(&journal)?;
+            if verify_system_targets(closure, system_paths).is_err() {
+                mark_recovery(store, &mut journal)?;
+                return Err(WorkflowError::Recovery(
+                    "activation was interrupted and the active system does not match the recorded closure; inspect NixOS generations and recover manually rather than repeating a possibly partial switch".into(),
+                ));
+            }
+            store.transition(&mut journal, Phase::Activated)?;
+            finish_activated(runner, store, &mut journal, state, system_paths)
+        }
+        Phase::Activated => {
+            let closure = recorded_closure(&journal)?;
+            verify_system_targets(closure, system_paths).map_err(|error| {
+                WorkflowError::Recovery(format!(
+                    "activated phase no longer matches the recorded closure: {error}"
+                ))
+            })?;
+            finish_activated(runner, store, &mut journal, state, system_paths)
+        }
+        Phase::CommitStarted => {
+            verify_system_targets(recorded_closure(&journal)?, system_paths).map_err(|error| {
+                WorkflowError::Recovery(format!(
+                    "cannot reconcile commit before verifying the active closure: {error}"
+                ))
+            })?;
+            let original_state = GitState {
+                head: journal.original_head.clone(),
+                ..state.clone()
+            };
+            if state.head == journal.original_head {
+                mark_recovery(store, &mut journal)?;
+                return Err(WorkflowError::Recovery(
+                    "commit may have been interrupted before writing a commit; hooks may have run, so automatic retry is disabled. Inspect the repository and hooks, then commit flake.lock manually or clear the transaction only after reconciling it".into(),
+                ));
+            }
+            let commit = verify_commit(runner, &original_state, &journal.candidate_lock_hash)?;
+            journal.commit = Some(commit);
+            store.transition(&mut journal, Phase::Committed)?;
+            finish_committed(runner, store, &mut journal, state, system_paths)
+        }
+        Phase::Committed => finish_committed(runner, store, &mut journal, state, system_paths),
+        Phase::PushStarted => resume_push(runner, store, state, system_paths),
+        Phase::Pushed => {
+            let commit = journal.commit.as_deref().ok_or_else(|| {
+                WorkflowError::Recovery("pushed phase has no recorded commit ID".into())
+            })?;
+            if state.head != commit {
+                return Err(WorkflowError::Recovery(
+                    "current HEAD does not match the recorded pushed commit".into(),
+                ));
+            }
+            verify_local_commit(runner, &state.root, commit, &journal.candidate_lock_hash)?;
+            let (remote, branch) = journal_upstream(&journal)?;
+            verify_recorded_remote(runner, &state.root, &journal, remote)?;
+            verify_remote_tip(runner, &state.root, remote, branch, commit)?;
+            store.transition(&mut journal, Phase::Completed)?;
+            store.remove_completed(&journal)?;
+            Ok("The transaction push was already verified; recovery state was cleared.".into())
+        }
+        Phase::Completed | Phase::Aborted => {
+            store.remove_completed(&journal)?;
+            Ok("The transaction was already complete; leftover journal files were cleared.".into())
+        }
+        unsupported => Err(WorkflowError::Recovery(format!(
+            "automatic resume is not supported for transaction phase {unsupported:?}"
+        ))),
+    }
+}
+
+fn restore_interrupted_pre_activation<R: CommandRunner>(
+    runner: &R,
+    store: &JournalStore,
+    journal: &mut Journal,
+    state: &GitState,
+) -> Result<String, WorkflowError> {
+    // Recheck immediately before writing: the earlier CLI preflight is not a
+    // substitute for detecting edits made while the process was starting.
+    git::preflight_resume(runner, &state.root, journal).map_err(|error| {
+        WorkflowError::Recovery(format!(
+            "repository changed during pre-activation recovery; no lock was restored: {error}"
+        ))
+    })?;
+    if journal.phase != Phase::RestoreStarted {
+        store.transition(journal, Phase::RestoreStarted)?;
+    }
+    let live_lock = fs::read(state.root.join("flake.lock"))
+        .map_err(|error| WorkflowError::Recovery(format!("cannot read live lock: {error}")))?;
+    if hash_bytes(&live_lock) != journal.original_lock_hash {
+        let original = fs::read(store.original_lock_path()).map_err(|error| {
+            WorkflowError::Recovery(format!("cannot read saved original lock: {error}"))
+        })?;
+        if let Err(error) = install_lock(&state.root, &original) {
+            mark_recovery(store, journal)?;
+            return Err(WorkflowError::Recovery(format!(
+                "could not restore the original lock; transaction state was retained: {error}"
+            )));
+        }
+    }
+    if let Err(error) = git::preflight_resume(runner, &state.root, journal) {
+        mark_recovery(store, journal)?;
+        return Err(WorkflowError::Recovery(format!(
+            "lock restoration could not be verified; transaction state was retained: {error}"
+        )));
+    }
+    store.transition(journal, Phase::Aborted)?;
+    store.remove_completed(journal)?;
+    Ok(
+        "interrupted before activation; original flake.lock restored and recovery state cleared"
+            .into(),
+    )
+}
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn activate_recorded_closure<R: CommandRunner>(
+    runner: &R,
+    store: &JournalStore,
+    journal: &mut Journal,
+    system_paths: &SystemPaths,
+) -> Result<(), WorkflowError> {
+    let closure = recorded_closure(journal)?.to_path_buf();
+    if !nix::is_system_closure(&closure) {
+        mark_recovery(store, journal)?;
+        return Err(WorkflowError::Recovery(
+            "recorded build closure is missing or invalid".into(),
+        ));
+    }
+    if journal.phase == Phase::Built {
+        store.transition(journal, Phase::ActivationStarted)?;
+    }
+    let switch = CommandSpec::new("sudo")
+        .args(["nixos-rebuild", "switch", "--store-path"])
+        .args([closure.as_os_str().to_owned()]);
+    let output = match runner.run_interactive(&switch) {
+        Ok(output) => output,
+        Err(error) => {
+            mark_recovery(store, journal)?;
+            return Err(WorkflowError::Activation(format!(
+                "could not resume activation: {error}"
+            )));
+        }
+    };
+    if output.code != Some(0) {
+        mark_recovery(store, journal)?;
+        return Err(WorkflowError::Activation(format!(
+            "resumed switch exited with status {:?}; inspect NixOS generations and use `sudo nixos-rebuild switch --rollback` if manual recovery is needed",
+            output.code
+        )));
+    }
+    if let Err(error) = verify_system_targets(&closure, system_paths) {
+        mark_recovery(store, journal)?;
+        return Err(WorkflowError::Activation(format!(
+            "resumed switch succeeded but verification failed: {error}"
+        )));
+    }
+    store.transition(journal, Phase::Activated)?;
+    Ok(())
+}
+
+fn finish_activated<R: CommandRunner>(
+    runner: &R,
+    store: &JournalStore,
+    journal: &mut Journal,
+    state: &GitState,
+    system_paths: &SystemPaths,
+) -> Result<String, WorkflowError> {
+    if journal.flags.no_commit {
+        store.transition(journal, Phase::Completed)?;
+        store.remove_completed(journal)?;
+        return Ok("Activation was verified; the lock remains intentionally uncommitted.".into());
+    }
+    verify_system_targets(recorded_closure(journal)?, system_paths).map_err(|error| {
+        WorkflowError::Recovery(format!(
+            "cannot resume commit before activation verification: {error}"
+        ))
+    })?;
+    if state.head != journal.original_head {
+        return Err(WorkflowError::Recovery(
+            "HEAD changed before the transaction commit; refusing to create another commit".into(),
+        ));
+    }
+    store.transition(journal, Phase::CommitStarted)?;
+    let commit = CommandSpec::new("git")
+        .args([
+            "commit",
+            "--only",
+            "-m",
+            "chore(nix): update flake inputs",
+            "-m",
+            "Recovered an interrupted nixos-update transaction.",
+            "--",
+            "flake.lock",
+        ])
+        .cwd(&state.root);
+    let output = match runner.run_interactive(&commit) {
+        Ok(output) => output,
+        Err(error) => {
+            mark_recovery(store, journal)?;
+            return Err(WorkflowError::Commit(error.to_string()));
+        }
+    };
+    if output.code != Some(0) {
+        mark_recovery(store, journal)?;
+        return Err(WorkflowError::Commit(format!(
+            "recovery commit exited with status {:?}; inspect hooks and Git state before retrying",
+            output.code
+        )));
+    }
+    let original_state = GitState {
+        head: journal.original_head.clone(),
+        ..state.clone()
+    };
+    let commit_id = verify_commit(runner, &original_state, &journal.candidate_lock_hash)?;
+    journal.commit = Some(commit_id.clone());
+    store.transition(journal, Phase::Committed)?;
+    finish_committed(runner, store, journal, state, system_paths)
+}
+
+fn finish_committed<R: CommandRunner>(
+    runner: &R,
+    store: &JournalStore,
+    journal: &mut Journal,
+    state: &GitState,
+    system_paths: &SystemPaths,
+) -> Result<String, WorkflowError> {
+    let commit = journal.commit.clone().ok_or_else(|| {
+        WorkflowError::Recovery("committed phase has no recorded commit ID".into())
+    })?;
+    if state.head != commit {
+        return Err(WorkflowError::Recovery(
+            "current HEAD does not match the transaction commit".into(),
+        ));
+    }
+    verify_system_targets(recorded_closure(journal)?, system_paths).map_err(|error| {
+        WorkflowError::Recovery(format!(
+            "committed transaction's active system no longer matches its closure: {error}"
+        ))
+    })?;
+    verify_local_commit(runner, &state.root, &commit, &journal.candidate_lock_hash)?;
+    if journal.flags.no_push {
+        store.transition(journal, Phase::Completed)?;
+        store.remove_completed(journal)?;
+        return Ok(format!(
+            "Recovered local commit {commit}; it was not pushed."
+        ));
+    }
+    let remote = journal.upstream_remote.as_deref().ok_or_else(|| {
+        WorkflowError::Recovery("journal has no configured upstream remote".into())
+    })?;
+    let branch = journal.upstream_branch.as_deref().ok_or_else(|| {
+        WorkflowError::Recovery("journal has no configured upstream branch".into())
+    })?;
+    journal.push_destination = Some(format!("{remote}/{branch}"));
+    store.transition(journal, Phase::PushStarted)?;
+    let push_state = GitState {
+        head: commit,
+        ..state.clone()
+    };
+    resume_push(runner, store, &push_state, system_paths)
+}
+
+fn recorded_closure(journal: &Journal) -> Result<&Path, WorkflowError> {
+    journal
+        .built_closure
+        .as_deref()
+        .ok_or_else(|| WorkflowError::Recovery("journal has no recorded build closure".into()))
+}
+
 pub fn resume_push<R: CommandRunner>(
     runner: &R,
     store: &JournalStore,
@@ -376,23 +699,11 @@ pub fn resume_push<R: CommandRunner>(
             "active system no longer matches the transaction: {error}"
         ))
     })?;
-    let remote = journal.upstream_remote.as_deref().ok_or_else(|| {
-        WorkflowError::Recovery("journal has no configured upstream remote".into())
-    })?;
-    let expected_url = journal
-        .upstream_url
-        .as_deref()
-        .ok_or_else(|| WorkflowError::Recovery("journal has no recorded upstream URL".into()))?;
-    let actual_url = git_output(runner, &state.root, ["remote", "get-url", remote])?;
-    if actual_url != expected_url {
+    let (remote, branch) = journal_upstream(&journal)?;
+    if let Err(error) = verify_recorded_remote(runner, &state.root, &journal, remote) {
         mark_recovery(store, &mut journal)?;
-        return Err(WorkflowError::Recovery(
-            "configured upstream URL changed since the transaction; refusing to push".into(),
-        ));
+        return Err(error);
     }
-    let branch = journal.upstream_branch.as_deref().ok_or_else(|| {
-        WorkflowError::Recovery("journal has no configured upstream branch".into())
-    })?;
     let destination = format!("{remote}/{branch}");
     let remote_ref = format!("refs/heads/{branch}");
     let current_tip = remote_tip(runner, &state.root, remote, &remote_ref)?;
@@ -625,6 +936,35 @@ fn configured_upstream(state: &GitState) -> Result<(String, String), WorkflowErr
     Ok((remote.clone(), branch.clone()))
 }
 
+fn journal_upstream(journal: &Journal) -> Result<(&str, &str), WorkflowError> {
+    let remote = journal.upstream_remote.as_deref().ok_or_else(|| {
+        WorkflowError::Recovery("journal has no configured upstream remote".into())
+    })?;
+    let branch = journal.upstream_branch.as_deref().ok_or_else(|| {
+        WorkflowError::Recovery("journal has no configured upstream branch".into())
+    })?;
+    Ok((remote, branch))
+}
+
+fn verify_recorded_remote<R: CommandRunner>(
+    runner: &R,
+    root: &Path,
+    journal: &Journal,
+    remote: &str,
+) -> Result<(), WorkflowError> {
+    let expected_url = journal
+        .upstream_url
+        .as_deref()
+        .ok_or_else(|| WorkflowError::Recovery("journal has no recorded upstream URL".into()))?;
+    let actual_url = git_output(runner, root, ["remote", "get-url", remote])?;
+    if actual_url != expected_url {
+        return Err(WorkflowError::Recovery(
+            "configured upstream URL changed since the transaction; refusing to push".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn verify_remote_tip<R: CommandRunner>(
     runner: &R,
     root: &Path,
@@ -726,6 +1066,8 @@ mod tests {
         fail_push: Cell<bool>,
         fail_activation: Cell<bool>,
         fail_commit: Cell<bool>,
+        activation_then_fail: Cell<bool>,
+        commit_then_fail: Cell<bool>,
         calls: RefCell<Vec<CommandSpec>>,
     }
 
@@ -772,6 +1114,9 @@ mod tests {
                     if spec.args.first().is_some_and(|arg| arg == "commit")
                         && self.fail_commit.get() =>
                 {
+                    if self.commit_then_fail.get() {
+                        let _ = SystemRunner.run_interactive(spec)?;
+                    }
                     Ok(CommandOutput {
                         code: Some(1),
                         stdout: vec![],
@@ -781,6 +1126,15 @@ mod tests {
                 "git" => SystemRunner.run_interactive(spec),
                 "sudo" => {
                     if self.fail_activation.get() {
+                        if self.activation_then_fail.get() {
+                            let closure = PathBuf::from(spec.args.last().unwrap());
+                            for target in [&self.paths.current_system, &self.paths.system_profile] {
+                                if target.exists() {
+                                    fs::remove_file(target)?;
+                                }
+                                symlink(&closure, target)?;
+                            }
+                        }
                         return Ok(CommandOutput {
                             code: Some(1),
                             stdout: vec![],
@@ -863,6 +1217,8 @@ mod tests {
             fail_push: Cell::new(false),
             fail_activation: Cell::new(false),
             fail_commit: Cell::new(false),
+            activation_then_fail: Cell::new(false),
+            commit_then_fail: Cell::new(false),
             calls: RefCell::new(Vec::new()),
         };
         let candidate = nix::resolve(&fake, &state.root, &[]).unwrap();
@@ -994,6 +1350,159 @@ mod tests {
     }
 
     #[test]
+    fn resume_restores_candidate_lock_after_interrupted_pre_activation_phase() {
+        let (repo, state_dir, _system, _, state, _, _, fake, paths, old, _, original) =
+            setup(false);
+        let store = JournalStore::new(state_dir.path());
+        let mut journal = store
+            .create(
+                JournalStart {
+                    repository: state.root.clone(),
+                    original_head: state.head.clone(),
+                    host: "host".into(),
+                    branch: state.branch.clone(),
+                    upstream: state.upstream.clone(),
+                    upstream_remote: state.upstream_remote.clone(),
+                    upstream_branch: state.upstream_branch.clone(),
+                    upstream_url: state.upstream_url.clone(),
+                    original_system: read_system_snapshot(&paths).unwrap(),
+                    flags: RequestedFlags {
+                        inputs: Vec::new(),
+                        build_only: false,
+                        no_commit: true,
+                        no_push: true,
+                    },
+                },
+                &original,
+                &fake.candidate,
+            )
+            .unwrap();
+        store
+            .transition(&mut journal, Phase::LockInstallStarted)
+            .unwrap();
+        fs::write(repo.path().join("flake.lock"), &fake.candidate).unwrap();
+        store
+            .transition(&mut journal, Phase::LockInstalled)
+            .unwrap();
+        store.transition(&mut journal, Phase::BuildStarted).unwrap();
+        store
+            .transition(&mut journal, Phase::RecoveryRequired)
+            .unwrap();
+
+        let resume_state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+        let message = resume(&fake, &store, &resume_state, &paths).unwrap();
+
+        assert!(message.contains("original flake.lock restored"));
+        assert_eq!(fs::read(repo.path().join("flake.lock")).unwrap(), original);
+        assert_eq!(fs::canonicalize(&paths.current_system).unwrap(), old);
+        assert!(!store.exists());
+        assert!(
+            !fake
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.program == "sudo"),
+            "pre-activation recovery must never invoke activation"
+        );
+    }
+
+    #[test]
+    fn resume_clears_prepared_transaction_without_touching_live_lock() {
+        let (repo, state_dir, _system, _, state, _, _, fake, paths, old, _, original) =
+            setup(false);
+        let store = JournalStore::new(state_dir.path());
+        store
+            .create(
+                JournalStart {
+                    repository: state.root.clone(),
+                    original_head: state.head.clone(),
+                    host: "host".into(),
+                    branch: state.branch.clone(),
+                    upstream: state.upstream.clone(),
+                    upstream_remote: state.upstream_remote.clone(),
+                    upstream_branch: state.upstream_branch.clone(),
+                    upstream_url: state.upstream_url.clone(),
+                    original_system: read_system_snapshot(&paths).unwrap(),
+                    flags: RequestedFlags {
+                        inputs: Vec::new(),
+                        build_only: false,
+                        no_commit: true,
+                        no_push: true,
+                    },
+                },
+                &original,
+                &fake.candidate,
+            )
+            .unwrap();
+
+        let journal = store.load().unwrap();
+        let resume_state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+        let message = resume(&fake, &store, &resume_state, &paths).unwrap();
+
+        assert!(message.contains("original flake.lock restored"));
+        assert_eq!(fs::read(repo.path().join("flake.lock")).unwrap(), original);
+        assert_eq!(fs::canonicalize(&paths.current_system).unwrap(), old);
+        assert!(!store.exists());
+        assert!(
+            !fake
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.program == "sudo"),
+            "prepared recovery must never invoke activation"
+        );
+    }
+
+    #[test]
+    fn resume_handles_lock_install_interruption_before_atomic_replacement() {
+        let (repo, state_dir, _system, _, state, _, _, fake, paths, old, _, original) =
+            setup(false);
+        let store = JournalStore::new(state_dir.path());
+        let mut journal = store
+            .create(
+                JournalStart {
+                    repository: state.root.clone(),
+                    original_head: state.head.clone(),
+                    host: "host".into(),
+                    branch: state.branch.clone(),
+                    upstream: state.upstream.clone(),
+                    upstream_remote: state.upstream_remote.clone(),
+                    upstream_branch: state.upstream_branch.clone(),
+                    upstream_url: state.upstream_url.clone(),
+                    original_system: read_system_snapshot(&paths).unwrap(),
+                    flags: RequestedFlags {
+                        inputs: Vec::new(),
+                        build_only: false,
+                        no_commit: true,
+                        no_push: true,
+                    },
+                },
+                &original,
+                &fake.candidate,
+            )
+            .unwrap();
+        store
+            .transition(&mut journal, Phase::LockInstallStarted)
+            .unwrap();
+
+        let resume_state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+        let message = resume(&fake, &store, &resume_state, &paths).unwrap();
+
+        assert!(message.contains("original flake.lock restored"));
+        assert_eq!(fs::read(repo.path().join("flake.lock")).unwrap(), original);
+        assert_eq!(fs::canonicalize(&paths.current_system).unwrap(), old);
+        assert!(!store.exists());
+        assert!(
+            !fake
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.program == "sudo"),
+            "lock-install recovery must never invoke activation"
+        );
+    }
+
+    #[test]
     fn activation_failure_retains_recovery_journal_and_does_not_commit() {
         let (repo, state_dir, _system, _, state, baseline, candidate, fake, paths, old, _, _) =
             setup(false);
@@ -1028,6 +1537,144 @@ mod tests {
             git_output(&SystemRunner, &state.root, ["rev-parse", "HEAD"]).unwrap(),
             state.head
         );
+        let store = JournalStore::new(state_dir.path());
+        let resume_state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+        let activation_calls = fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.program == "sudo")
+            .count();
+        assert!(resume(&fake, &store, &resume_state, &paths).is_err());
+        assert_eq!(
+            fake.calls
+                .borrow()
+                .iter()
+                .filter(|call| call.program == "sudo")
+                .count(),
+            activation_calls,
+            "ambiguous activation recovery must not repeat switch"
+        );
+    }
+
+    #[test]
+    fn resume_recognizes_activation_that_completed_before_command_failure() {
+        let (repo, state_dir, _system, cli, state, baseline, candidate, fake, paths, _, new, _) =
+            setup(false);
+        fake.fail_activation.set(true);
+        fake.activation_then_fail.set(true);
+        assert!(
+            run_update(
+                &fake,
+                &cli,
+                &state,
+                &baseline,
+                &candidate,
+                "host",
+                &paths,
+                state_dir.path()
+            )
+            .is_err()
+        );
+        let store = JournalStore::new(state_dir.path());
+        let journal = store.load().unwrap();
+        assert_eq!(journal.recovery_from, Some(Phase::ActivationStarted));
+        let resume_state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+        let result = resume(&fake, &store, &resume_state, &paths).unwrap();
+        assert!(result.contains("intentionally uncommitted"));
+        assert_eq!(fs::canonicalize(&paths.current_system).unwrap(), new);
+        assert_eq!(
+            git_output(&SystemRunner, repo.path(), ["rev-parse", "HEAD"]).unwrap(),
+            state.head
+        );
+        assert!(!store.exists());
+    }
+
+    #[test]
+    fn resume_reconciles_written_commit_then_pushes_without_recommitting() {
+        let (repo, state_dir, _system, _, _state, _baseline, candidate, fake, paths, _, new, _) =
+            setup(false);
+        let remote_dir = tempfile::tempdir().unwrap();
+        let bare = remote_dir.path().join("origin.git");
+        let git_cmd = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git_cmd(remote_dir.path(), &["init", "--bare", "-q", "origin.git"]);
+        git_cmd(
+            repo.path(),
+            &["remote", "add", "team/origin", bare.to_str().unwrap()],
+        );
+        git_cmd(repo.path(), &["push", "-u", "team/origin", "main"]);
+        let state = preflight(&SystemRunner, repo.path(), true, true).unwrap();
+        let baseline = git::safety_snapshot(&SystemRunner, repo.path()).unwrap();
+        fake.fail_commit.set(true);
+        fake.commit_then_fail.set(true);
+        let cli = Cli::try_parse_from([
+            "nixos-update",
+            "--flake",
+            repo.path().to_str().unwrap(),
+            "--host",
+            "host",
+        ])
+        .unwrap();
+        assert!(
+            run_update(
+                &fake,
+                &cli,
+                &state,
+                &baseline,
+                &candidate,
+                "host",
+                &paths,
+                state_dir.path()
+            )
+            .is_err()
+        );
+        let store = JournalStore::new(state_dir.path());
+        let journal = store.load().unwrap();
+        assert_eq!(journal.recovery_from, Some(Phase::CommitStarted));
+        assert!(journal.commit.is_none());
+        let resume_state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+        let result = resume(&fake, &store, &resume_state, &paths).unwrap();
+        assert!(result.contains("Resumed and verified push"));
+        assert_eq!(fs::canonicalize(&paths.current_system).unwrap(), new);
+        assert_ne!(
+            git_output(&SystemRunner, repo.path(), ["rev-parse", "HEAD"]).unwrap(),
+            state.head
+        );
+        let remote_lock = Command::new("git")
+            .args([
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "show",
+                "main:flake.lock",
+            ])
+            .output()
+            .unwrap();
+        assert!(remote_lock.status.success());
+        assert_eq!(
+            remote_lock.stdout,
+            fs::read(repo.path().join("flake.lock")).unwrap()
+        );
+        let commit_calls = fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| {
+                call.program == "git" && call.args.first().is_some_and(|arg| arg == "commit")
+            })
+            .count();
+        assert_eq!(commit_calls, 1, "resume must not rerun commit hooks");
+        assert!(!store.exists());
     }
 
     #[test]
@@ -1068,6 +1715,28 @@ mod tests {
         assert_eq!(
             git_output(&SystemRunner, &state.root, ["rev-parse", "HEAD"]).unwrap(),
             state.head
+        );
+        let resume_state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+        assert!(
+            resume(
+                &fake,
+                &JournalStore::new(state_dir.path()),
+                &resume_state,
+                &paths
+            )
+            .is_err()
+        );
+        let commit_calls = fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| {
+                call.program == "git" && call.args.first().is_some_and(|arg| arg == "commit")
+            })
+            .count();
+        assert_eq!(
+            commit_calls, 1,
+            "resume must not rerun possibly executed hooks"
         );
     }
 

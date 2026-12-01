@@ -41,7 +41,41 @@ fn run(cli: Cli) -> i32 {
         }
     };
     let runner = SystemRunner;
-    let require_branch = matches!(cli.mode(), cli::Mode::Update | cli::Mode::Resume);
+    if cli.mode() == cli::Mode::Resume {
+        let state_dir = match repository_lock::transaction_dir(&canonical_flake) {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("recovery failed: {error}");
+                return 9;
+            }
+        };
+        let store = transaction::JournalStore::new(&state_dir);
+        let journal = match store.load() {
+            Ok(journal) => journal,
+            Err(error) => {
+                eprintln!("recovery failed: {error}");
+                return 9;
+            }
+        };
+        let state = match git::preflight_resume(&runner, &canonical_flake, &journal) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("recovery preflight failed: {error}");
+                return 9;
+            }
+        };
+        return match workflow::resume(&runner, &store, &state, &workflow::SystemPaths::default()) {
+            Ok(message) => {
+                println!("Complete: {message}");
+                0
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                error.exit_code()
+            }
+        };
+    }
+    let require_branch = cli.mode() == cli::Mode::Update;
     let state = match git::preflight(&runner, &canonical_flake, require_branch, cli.pushes()) {
         Ok(state) => state,
         Err(error) => {
@@ -56,7 +90,7 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     };
-    let transaction_directory = if matches!(cli.mode(), cli::Mode::Update | cli::Mode::Resume) {
+    let transaction_directory = if cli.mode() == cli::Mode::Update {
         let state_dir = match repository_lock::transaction_dir(&state.root) {
             Ok(path) => path,
             Err(error) => {
@@ -82,28 +116,6 @@ fn run(cli: Cli) -> i32 {
         state.root.display(),
         &state.head[..state.head.len().min(12)]
     );
-    if cli.mode() == cli::Mode::Resume {
-        let result = workflow::resume_push(
-            &runner,
-            &transaction::JournalStore::new(
-                transaction_directory
-                    .as_deref()
-                    .expect("resume mode has transaction directory"),
-            ),
-            &state,
-            &workflow::SystemPaths::default(),
-        );
-        return match result {
-            Ok(message) => {
-                println!("Complete: {message}");
-                0
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                error.exit_code()
-            }
-        };
-    }
     let candidate = match nix::resolve(&runner, &state.root, &cli.inputs) {
         Ok(candidate) => candidate,
         Err(error) => {
@@ -208,7 +220,7 @@ fn run(cli: Cli) -> i32 {
                 }
             }
         }
-        cli::Mode::Resume => unreachable!("resume is handled before candidate resolution"),
+        cli::Mode::Resume => unreachable!("resume is handled before normal preflight"),
     }
 }
 

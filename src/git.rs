@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::command::{CommandRunner, CommandSpec};
+use crate::transaction::Journal;
 
 #[derive(Debug, Error)]
 pub enum PreflightError {
@@ -253,6 +254,118 @@ pub fn preflight<R: CommandRunner>(
     })
 }
 
+pub fn preflight_resume<R: CommandRunner>(
+    runner: &R,
+    flake: &Path,
+    journal: &Journal,
+) -> Result<GitState, PreflightError> {
+    let root = fs::canonicalize(flake).map_err(|source| PreflightError::Path {
+        path: flake.to_path_buf(),
+        source,
+    })?;
+    if root != journal.repository {
+        return Err(PreflightError::NotRepositoryRoot(root));
+    }
+    let git_root = git_text(runner, &root, ["rev-parse", "--show-toplevel"])?;
+    let canonical_git_root =
+        fs::canonicalize(git_root.trim()).map_err(|e| PreflightError::Git(e.to_string()))?;
+    if canonical_git_root != root {
+        return Err(PreflightError::NotRepositoryRoot(root));
+    }
+    for name in ["flake.nix", "flake.lock"] {
+        let path = root.join(name);
+        let metadata =
+            fs::symlink_metadata(path).map_err(|_| PreflightError::InvalidFlakeFile(name))?;
+        if !metadata.file_type().is_file() {
+            return Err(PreflightError::InvalidFlakeFile(name));
+        }
+        git_text(runner, &root, ["ls-files", "--error-unmatch", name])
+            .map_err(|_| PreflightError::InvalidFlakeFile(name))?;
+    }
+    let head = git_text(runner, &root, ["rev-parse", "HEAD"])?;
+    let branch = optional_git_text(
+        runner,
+        &root,
+        ["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )?;
+    if branch != journal.branch {
+        return Err(PreflightError::Git(
+            "current branch does not match the transaction journal".into(),
+        ));
+    }
+    let lock = fs::read(root.join("flake.lock"))
+        .map_err(|e| PreflightError::Git(format!("cannot read flake.lock: {e}")))?;
+    let lock_hash = hash(&lock);
+    let phase = if journal.phase == crate::transaction::Phase::RecoveryRequired {
+        journal.recovery_from.ok_or_else(|| {
+            PreflightError::Git("recovery journal has no interrupted phase".into())
+        })?
+    } else {
+        journal.phase
+    };
+    use crate::transaction::Phase;
+    let is_pre_activation = matches!(
+        phase,
+        Phase::Prepared
+            | Phase::LockInstallStarted
+            | Phase::LockInstalled
+            | Phase::BuildStarted
+            | Phase::RestoreStarted
+    );
+    let lock_is_original = lock_hash == journal.original_lock_hash;
+    let lock_is_candidate = lock_hash == journal.candidate_lock_hash;
+    let valid_lock_for_phase = match phase {
+        Phase::Prepared => lock_is_original,
+        Phase::LockInstallStarted | Phase::RestoreStarted => lock_is_original || lock_is_candidate,
+        Phase::LockInstalled | Phase::BuildStarted => lock_is_candidate,
+        _ => lock_is_candidate,
+    };
+    if !valid_lock_for_phase {
+        return Err(PreflightError::Git(
+            "live flake.lock does not match a safe state for the recorded transaction phase".into(),
+        ));
+    }
+    let status = git_bytes(
+        runner,
+        &root,
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+        ],
+    )?;
+    let is_original_head = head == journal.original_head;
+    let expected_status: &[u8] = if is_pre_activation {
+        if !is_original_head {
+            return Err(PreflightError::Git(
+                "HEAD changed before activation was recorded".into(),
+            ));
+        }
+        if lock_is_original {
+            b""
+        } else {
+            b" M flake.lock\n"
+        }
+    } else if is_original_head {
+        b" M flake.lock\n"
+    } else {
+        b""
+    };
+    if status != expected_status {
+        return Err(PreflightError::Dirty);
+    }
+    Ok(GitState {
+        root,
+        head,
+        branch,
+        upstream: journal.upstream.clone(),
+        upstream_remote: journal.upstream_remote.clone(),
+        upstream_branch: journal.upstream_branch.clone(),
+        upstream_url: journal.upstream_url.clone(),
+    })
+}
+
 fn optional_git_text<R: CommandRunner, const N: usize>(
     runner: &R,
     cwd: &Path,
@@ -369,6 +482,151 @@ mod tests {
             preflight(&SystemRunner, dir.path(), true, false),
             Err(PreflightError::DetachedHead)
         ));
+    }
+
+    #[test]
+    fn real_git_preflight_rejects_modified_staged_and_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        fs::write(dir.path().join("flake.nix"), "original").unwrap();
+        fs::write(dir.path().join("flake.lock"), "{}").unwrap();
+        run(&["add", "flake.nix", "flake.lock"]);
+        run(&["commit", "-qm", "initial"]);
+
+        fs::write(dir.path().join("flake.nix"), "modified").unwrap();
+        assert!(matches!(
+            preflight(&SystemRunner, dir.path(), false, false),
+            Err(PreflightError::Dirty)
+        ));
+
+        run(&["add", "flake.nix"]);
+        assert!(matches!(
+            preflight(&SystemRunner, dir.path(), false, false),
+            Err(PreflightError::Dirty)
+        ));
+
+        run(&["reset", "--hard", "-q", "HEAD"]);
+        fs::write(dir.path().join("stray"), "untracked").unwrap();
+        assert!(matches!(
+            preflight(&SystemRunner, dir.path(), false, false),
+            Err(PreflightError::Dirty)
+        ));
+    }
+
+    #[test]
+    fn mutating_preflight_requires_upstream_when_push_is_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        fs::write(dir.path().join("flake.nix"), "{}").unwrap();
+        fs::write(dir.path().join("flake.lock"), "{}").unwrap();
+        run(&["add", "flake.nix", "flake.lock"]);
+        run(&["commit", "-qm", "initial"]);
+
+        assert!(matches!(
+            preflight(&SystemRunner, dir.path(), true, true),
+            Err(PreflightError::MissingUpstream)
+        ));
+    }
+
+    #[test]
+    fn mutating_preflight_rejects_remote_advance_before_transaction() {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(remote_dir.path(), &["init", "--bare", "-q", "remote.git"]);
+        run(local.path(), &["init", "-q", "-b", "main"]);
+        run(local.path(), &["config", "user.name", "Test"]);
+        run(
+            local.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        fs::write(local.path().join("flake.nix"), "{}").unwrap();
+        fs::write(local.path().join("flake.lock"), "{}").unwrap();
+        run(local.path(), &["add", "flake.nix", "flake.lock"]);
+        run(local.path(), &["commit", "-qm", "initial"]);
+        let remote_path = remote_dir.path().join("remote.git");
+        run(
+            local.path(),
+            &["remote", "add", "origin", remote_path.to_str().unwrap()],
+        );
+        run(local.path(), &["push", "-u", "origin", "main"]);
+
+        run(
+            other.path(),
+            &[
+                "clone",
+                "-q",
+                "--branch",
+                "main",
+                remote_path.to_str().unwrap(),
+                ".",
+            ],
+        );
+        run(other.path(), &["config", "user.name", "Other"]);
+        run(
+            other.path(),
+            &["config", "user.email", "other@example.invalid"],
+        );
+        fs::write(other.path().join("advance"), "remote change").unwrap();
+        run(other.path(), &["add", "advance"]);
+        run(other.path(), &["commit", "-qm", "advance remote"]);
+        run(other.path(), &["push", "origin", "HEAD:main"]);
+
+        assert!(matches!(
+            preflight(&SystemRunner, local.path(), true, true),
+            Err(PreflightError::UpstreamMismatch)
+        ));
+        assert!(!local.path().join("advance").exists());
+        assert_ne!(
+            git_text(&SystemRunner, local.path(), ["rev-parse", "HEAD"]).unwrap(),
+            git_text(
+                &SystemRunner,
+                local.path(),
+                ["rev-parse", "HEAD@{upstream}"]
+            )
+            .unwrap(),
+            "fetch updates the tracking ref but does not move local HEAD"
+        );
     }
 
     #[test]

@@ -28,52 +28,75 @@ from the current files; do not recreate or discard application work.
   remote test covers remote names containing `/`.
 - `cargo fmt --check`, `cargo test --locked --offline`, and
   `cargo clippy --all-targets --locked --offline -- -D warnings` pass. The
-  suite now has 23 tests, including temporary-remote commit/push, push retry
-  without rebuild/recommit, and activation/commit failure injection. No host
-  activation or host configuration mutation was performed.
+  suite now has 31 tests, including temporary-remote commit/push, push retry
+  without rebuild/recommit, dirty/staged/untracked preflight, missing-upstream
+  and remote-advance checks, interrupted pre-activation recovery before and
+  after atomic lock replacement, interruption after activation, commit
+  reconciliation after the commit was written, and commit-hook failure
+  refusal. No host activation or host configuration mutation was performed.
 - `nix eval --raw --no-update-lock-file --no-write-lock-file
-  .#packages.x86_64-linux.default.drvPath` successfully evaluates the new
-  package output. A build was not run because `src/transaction.rs` and
-  `src/workflow.rs` are untracked and, as confirmed by `nix flake metadata`, are
-  absent from the Git flake source snapshot. The Nix package build requires
-  new source files to be tracked; conventional Cargo builds include them from
-  the working tree.
+  .#packages.x86_64-linux.default.drvPath` successfully evaluates the package.
+  `nix build --no-link --no-update-lock-file --no-write-lock-file .#` passed
+  with the current 31-test suite and ran the Nix package test phase.
+  The isolated build requires `pkgs.git` in `nativeCheckInputs` because tests
+  spawn Git.
 - `nix flake check --no-build --all-systems --no-update-lock-file
   --no-write-lock-file .` passes and evaluates package, app, check, and dev
   shell outputs for both declared Linux systems. This is an evaluation only,
   not evidence that the Rust package builds on either system.
+- `nix build --no-link --no-update-lock-file --no-write-lock-file
+  .#nixos-vm-test` passed. It booted a disposable QEMU NixOS machine, updated
+  a temporary Git-managed flake from a changed local Git input, built and
+  activated the candidate using its exact store path, checked the changed
+  `/etc` marker and system symlinks, committed only `flake.lock`, pushed to a
+  local bare remote, and compared the pushed lock. The host NixOS configuration
+  was not accessed or changed. The VM test was rerun after the latest recovery
+  changes and passed again.
 
 ## Known gaps and limitations
 
-- `--resume` currently handles only a pending/interrupted push. It verifies
-  the local commit and clean worktree, active closure, unchanged remote URL,
-  and remote tip. It recognizes an already completed push and retries only if
-  the remote still points to the original HEAD. Other recovery phases are
-  intentionally rejected and require manual reconciliation.
+- `--resume` handles the Built, ActivationStarted (only if the recorded
+  closure is active), Activated, CommitStarted (only if Git proves the commit
+  exists), Committed, PushStarted, and Pushed states. It never reruns build or
+  commit hooks when the transaction's outcome is ambiguous. If activation
+  began but the recorded closure is not active, or a commit phase has no
+  observable commit, it stops for manual inspection. Prepared, lock-install,
+  build, and restore interruptions before activation are reconciled only when
+  HEAD and working-tree state match the journal and the live lock matches the
+  original or candidate hash allowed by that phase; resume restores the
+  original lock and clears the transaction without activating.
 - Workflow tests cover build failure restoration, `--no-commit` activation,
-  and successful commit/push. Add fault injection around activation, commit,
-  and push failures.
+  successful commit/push, injected activation, commit, and push failures, and
+  recovery from prepared, lock-install, and interrupted build phases.
 - The build command and `--store-path` behavior are supported by upstream
-  documentation and local help, but have not yet been exercised against an
-  actual project NixOS configuration. A disposable-VM integration test remains
-  required by the spec.
-- The flake now exports a default package/app and a package check alongside the
-  development shell. A Nix package build has not yet been verified; CI and the
-  NixOS VM test remain outstanding.
-- The selected project license is `GPL-3.0-or-later`; add the full license
-  text before release.
+  documentation and local help, and exercised against a disposable VM target.
+  The maintainer's actual NixOS configuration has not been tested.
+- The flake exports a default package/app and a package check alongside the
+  development shell. The x86_64 Linux package build and test phase pass. The
+  `packages.x86_64-linux.aarch64-cross` output cross-compiles successfully;
+  `file` confirms it is an ARM aarch64 ELF binary. Cross compilation disables
+  the target test phase. Building the native `packages.aarch64-linux.default`
+  derivation on this x86_64 host fails with a platform mismatch because no
+  aarch64 builder or emulation is configured. The opt-in x86_64 NixOS VM test
+  passes.
+- `.gitea/workflows/ci.yaml` runs format, test, Clippy, flake evaluation, and
+  the package build on pushes and pull requests. It uses Gitea Runner's built-in
+  checkout and expects a `nix` host label with Nix flakes, rustup, and Git
+  installed; the optional VM job also needs QEMU resources. The workflow has
+  not yet run on the maintainer's Gitea instance. Gitea Actions and a registered
+  runner must be enabled/configured there. It does not depend on GitHub Actions.
+- `.github/workflows/ci.yml` provides the matching workflow for a future GitHub
+  repository, using GitHub-hosted Ubuntu runners and the pinned checkout/Nix
+  installer actions. Its VM test is also opt-in. Neither provider's workflow
+  has been run remotely yet.
+- `Cargo.toml` declares `GPL-3.0-or-later`; `COPYING` contains the complete GPLv3
+  text. The README identifies the license and points to the full text.
 - The worktree contains uncommitted application changes. Preserve them.
 
 ## Next implementation steps
 
-1. Rerun format, test, and Clippy checks after the current edits.
-2. Add interruption reconciliation for activation and commit phases, plus
-   failure injection for those phases. Never retry a side effect until
-   observed state proves it is pending.
-3. Build the Nix package after the new source modules are tracked; add CI while
-   keeping rustup as the shell's Rust manager and preserving Cargo usage.
-4. Add opt-in disposable NixOS VM coverage. Do not run a real host update as a
-   development test.
+1. Continue closing the listed recovery fault-injection gaps. Do not run a real
+   host update as a development test.
 
 ## Upstream references
 
