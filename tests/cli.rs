@@ -75,6 +75,15 @@ fn check_no_changes_preserves_live_git_and_rejects_unknown_selector() {
         String::from_utf8_lossy(&checked.stderr)
     );
     assert!(String::from_utf8_lossy(&checked.stdout).contains("Inputs: no changes"));
+    let git_override = cli(&["--check"])
+        .env("GIT_DIR", repo.join(".git"))
+        .output()
+        .unwrap();
+    assert_eq!(git_override.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&git_override.stderr)
+            .contains("inherited Git environment overrides are unsupported")
+    );
     let bad = cli(&["--check", "--input", "misspelled"]).output().unwrap();
     assert_eq!(bad.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("unsupported input selector"));

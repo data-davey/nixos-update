@@ -7,6 +7,12 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
+      clearGitTestEnvironment = ''
+        # The CLI rejects Git overrides. Keep checkout settings out of test fixtures.
+        for gitVariable in "''${!GIT_@}"; do
+          unset "$gitVariable"
+        done
+      '';
       mkCli = pkgs: doCheck: pkgs.rustPlatform.buildRustPackage {
         pname = "nixos-update";
         version = "0.1.0";
@@ -14,6 +20,7 @@
         cargoLock.lockFile = ./Cargo.lock;
         doCheck = doCheck;
         nativeCheckInputs = [ pkgs.git ];
+        preCheck = clearGitTestEnvironment;
         meta = {
           description = "Safely update a Git-managed NixOS flake";
           mainProgram = "nixos-update";
@@ -201,6 +208,10 @@
               git
               rustup
               stdenv.cc
+              (writeShellScriptBin "with-clean-git-env" ''
+                ${clearGitTestEnvironment}
+                exec "$@"
+              '')
             ];
           };
         });

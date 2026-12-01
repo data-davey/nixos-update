@@ -25,15 +25,15 @@ jobs:
       - name: Format
         run: nix develop --command cargo fmt --check
       - name: Test
-        run: nix develop --command cargo test --locked
+        run: nix develop --command with-clean-git-env cargo test --locked
       - name: Test Rust MSRV
-        run: nix develop --command cargo +1.85.0 test --locked
+        run: nix develop --command with-clean-git-env cargo +1.85.0 test --locked
       - name: Clippy
         run: nix develop --command cargo clippy --all-targets --locked -- -D warnings
       - name: Evaluate flake outputs
         run: nix flake check --no-build --all-systems
       - name: Check real Nix source and GC behavior
-        run: nix develop --command cargo test --locked nix::tests -- --ignored
+        run: nix develop --command with-clean-git-env cargo test --locked nix::tests -- --ignored
       - name: Build package
         run: nix build --no-link .#
 
