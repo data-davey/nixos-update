@@ -1410,6 +1410,35 @@ mod tests {
     }
 
     #[test]
+    fn default_update_commits_locally_without_an_upstream() {
+        let (repo, state_dir, _system, _, _, _, candidate, fake, paths, _, new, _) =
+            setup(false);
+        let cli = Cli::try_parse_from(["nixos-update", "--host", "host"]).unwrap();
+        let state = preflight(&SystemRunner, repo.path(), true, cli.pushes()).unwrap();
+        let baseline = git::safety_snapshot(&SystemRunner, &state.root).unwrap();
+        let active = state_dir.path().join("active");
+        let message = run_update(
+            &fake, &cli, &state, &baseline, &candidate, "host", &paths, &active,
+        )
+        .unwrap();
+        assert!(message.contains("committed locally"));
+        assert!(message.contains("not pushed"));
+        assert_eq!(fs::canonicalize(&paths.current_system).unwrap(), new);
+        assert_ne!(
+            git::git_text(&SystemRunner, repo.path(), ["rev-parse", "HEAD"]).unwrap(),
+            state.head
+        );
+        assert!(
+            !fake
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.args.iter().any(|arg| arg == "push" || arg == "ls-remote"))
+        );
+        assert!(!JournalStore::new(active).exists());
+    }
+
+    #[test]
     fn build_failure_leaves_original_lock_without_activation() {
         let (
             repo,
@@ -1745,6 +1774,7 @@ mod tests {
             repo.path().to_str().unwrap(),
             "--host",
             "host",
+            "--push",
         ])
         .unwrap();
         assert!(
@@ -1907,6 +1937,7 @@ mod tests {
             repo.path().to_str().unwrap(),
             "--host",
             "host",
+            "--push",
         ])
         .unwrap();
         let result = run_update(
@@ -1991,6 +2022,7 @@ mod tests {
             repo.path().to_str().unwrap(),
             "--host",
             "host",
+            "--push",
         ])
         .unwrap();
         let receive_hook = bare.join("hooks/pre-receive");
@@ -2329,7 +2361,7 @@ mod tests {
             git(repo.path(), &["push", "-qu", "-u", "origin", "main"]);
             let state = preflight(&SystemRunner, repo.path(), true, true).unwrap();
             let baseline = git::safety_snapshot(&SystemRunner, repo.path()).unwrap();
-            let cli = Cli::try_parse_from(["nixos-update", "--host", "host"]).unwrap();
+            let cli = Cli::try_parse_from(["nixos-update", "--host", "host", "--push"]).unwrap();
             fake.lose_push_result.set(true);
             fake.push_leaves_descendants.set(descendants);
             let active = state_dir.path().join("active");
@@ -2593,7 +2625,7 @@ mod tests {
             .unwrap();
             let state = preflight(&SystemRunner, repo.path(), true, true).unwrap();
             let baseline = git::safety_snapshot(&SystemRunner, repo.path()).unwrap();
-            let cli = Cli::try_parse_from(["nixos-update", "--host", "host"]).unwrap();
+            let cli = Cli::try_parse_from(["nixos-update", "--host", "host", "--push"]).unwrap();
             let store = JournalStore::new(state_dir.path().join("active"));
             let live = repo.path().join("flake.lock");
             let displaced = store.directory().join("displaced.lock");

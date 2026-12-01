@@ -1,15 +1,15 @@
 # nixos-update
 
-[![GitHub CI](https://img.shields.io/badge/GitHub%20CI-workflow-2088ff?logo=githubactions)](.github/workflows/ci.yml)
+[![GitHub CI](https://github.com/data-davey/nixos-update/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/data-davey/nixos-update/actions/workflows/ci.yml)
 [![Releases](https://img.shields.io/badge/Release-GitHub-181717?logo=github)](https://github.com/data-davey/nixos-update/releases)
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/Licence-GPL--3.0--or--later-blue)](COPYING)
 
 ## Overview
 
-`nixos-update` updates a Git-managed NixOS flake for one machine. It resolves
+`nixos-update` is a recoverable, transactional update utility for a Git-managed NixOS flake on one machine. It resolves
 new input revisions, builds the selected system, and switches to the exact
-Nix store path it built. After verifying the switch, it can commit
-`flake.lock` and push that commit to a supported upstream.
+Nix store path it built. After verifying the switch, it commits
+`flake.lock` locally by default. Pushing to a supported upstream is opt-in.
 
 **Note:** In current development. I'm still live testing on my systems to make sure its robust for a first release. Feedback welcome.
 
@@ -51,7 +51,7 @@ enable the `nix-command` and `flakes` experimental features, then clone the
 source and install the default package into your user profile.
 
 ```sh
-git clone https://git.taskcomply.com/data-davey/nixos-update.git
+git clone https://github.com/data-davey/nixos-update.git
 cd nixos-update
 nix profile add .#
 nixos-update --version
@@ -87,20 +87,19 @@ that commit. See [Safety](#safety) for checkout and filesystem requirements.
 
 Run these from the root of your clean NixOS configuration checkout. The
 local hostname must match an entry in `nixosConfigurations`. The preview
-prints the candidate input changes and the default plan, which includes
-pushing. Run the second command when you're ready to activate and commit
-locally. It works with a GitHub or Gitea remote, or with no remote configured.
+prints the candidate input changes and the default plan, without pushing.
+Run the second command when you're ready to activate and commit locally. It works with a GitHub or Gitea remote, or with no remote configured.
 
 ```sh
 nixos-update --flake . --dry-run
-nixos-update --flake . --no-push
+nixos-update --flake .
 ```
 
 ## Usage
 
 With no options, `nixos-update` uses `/etc/nixos` and the local hostname.
-It updates all inputs, activates the build, commits the lock, and pushes
-to the configured upstream. Push mode requires a local bare repository
+It updates all inputs, activates the build, and commits the lock locally.
+Use `--push` to opt into pushing. Push mode requires a local bare repository
 whose branch already points to the starting commit. Run the tool on the
 machine you intend to update. `--host` selects a flake output for that machine.
 
@@ -110,16 +109,17 @@ machine you intend to update. `--host` selects a flake output for that machine.
 | `--host NAME` | Select `nixosConfigurations.<NAME>`. Defaults to the local hostname. |
 | `--input NAME` | Update a locked input. Repeat to select multiple inputs. Use slash-separated names for nested inputs. Omit to update all inputs. |
 | `--check` | Report input changes, if any, without writing the live lock. |
-| `--dry-run` | Report input changes and, when there are changes, print the default update plan. It skips build and activation and does not validate the push destination. |
+| `--dry-run` | Report input changes and, when there are changes, print the default update plan. It skips build and activation; the default plan does not push. |
 | `--build-only` | Build the candidate system without installing the lock, activating, committing, or pushing. The output path has no persistent GC root from this command. |
 | `--no-commit` | Activate and leave the updated lock uncommitted. Also skips push. |
-| `--no-push` | Activate and commit locally. |
+| `--push` | Activate, commit, and push to a supported local bare upstream. |
+| `--no-push` | Activate and commit locally (explicit compatibility option; the default). |
 | `--resume` | Continue a recoverable transaction using its recorded host and options. Use its original checkout and state directory. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the installed version. |
 
 Choose at most one of `--check`, `--dry-run`, `--build-only`, and
-`--resume`. The two Git switches apply to the default update mode.
+`--resume`. The three Git switches apply only to the normal update mode. `--push` conflicts with `--no-commit` and `--no-push`.
 `--host` is unavailable with `--check` and `--resume`, and `--input` is
 unavailable with `--resume`. A valid run with no input changes exits
 successfully without building, activating, committing, or pushing. A
@@ -137,8 +137,9 @@ nixos-update --flake . --resume
 ```
 
 Run the last command only for an existing interrupted transaction. If you
-use an SSH or HTTPS upstream, run the update with `--no-push` and push the
-verified local commit through your usual Git workflow. After
+use an SSH or HTTPS upstream, run the default update and push the verified
+local commit through your usual Git workflow. For a supported local bare
+upstream, use `nixos-update --flake . --push` to opt into automatic push. After
 `--no-commit`, review and commit the modified lock before running another
 update.
 
@@ -178,8 +179,8 @@ Activation verification requires a successful switch exit, the same boot,
 and both `/run/current-system` and `/nix/var/nix/profiles/system` pointing
 to the built closure. Service health and booting a new generation are
 outside that check. After activation, the updater verifies the commit's
-parent, changed path, and lock contents. It uses a non-forced push and
-reads the upstream branch tip back to verify the result at that moment.
+parent, changed path, and lock contents. With `--push`, it uses a non-forced
+push and reads the upstream branch tip back to verify the result at that moment.
 
 Use one updater account and state directory, and pause other writers
 during an update. The host and repository locks are advisory. Independent
