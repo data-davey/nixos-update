@@ -51,9 +51,8 @@ processes can act between observations and bypass both advisory locks. See
   rebuild matched the previous output. The guest exercised the exact switch
   with ordinary Nix trust, owner-run Git, selective build-only, a lock-only
   commit, an observed local push and a repeat run. No host activation was used.
-- The historical pre-remediation cross build established an aarch64 executable
-  format only. The reported Gitea runs stopped at the Rust test step. A passing
-  native aarch64 package and test run is still pending.
+- The maintainer reported a successful Gitea `nix-arm64` checks job after the
+  CI fixture fixes. The job covers native aarch64 tests and package build.
   Fault tests cover representative transition boundaries. Exhaustive
   power-loss and filesystem fault coverage remains pending.
 
@@ -91,8 +90,8 @@ processes requires manual reconciliation. The 50 regular tests passed on the
 development toolchain and Rust 1.85. The isolated x86_64 Nix package and
 disposable NixOS VM also passed with the new runner.
 
-Physical power-loss behavior across filesystem types, the broader
-runtime-version matrix, native aarch64, and remote CI remain unverified.
+Physical power-loss behavior across filesystem types and the broader
+runtime-version matrix remain unverified.
 
 ## Resume through push
 
@@ -121,8 +120,9 @@ The developer shell uses rustup and the repository toolchain pin. The Nix
 package uses the Rust toolchain from pinned nixpkgs. Both CI definitions run
 the project toolchain and a separate Rust 1.85.0 test. The native Gitea
 checks job targets `nix-arm64`, and the opt-in VM job targets
-`[nix, x86_64, qemu]`. The local package build and VM run are separate
-from remote CI results.
+`[nix, x86_64, qemu]`. The maintainer reported the native Gitea checks job
+passed, including the package build. Remote runs of the opt-in VM job and
+the GitHub workflow remain unverified.
 
 The main Gitea checkout uses a read-only token through a per-command Git config
 environment variable, with no token in the Git argument list or saved config.
