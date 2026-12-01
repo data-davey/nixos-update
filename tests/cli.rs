@@ -1,6 +1,9 @@
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{
+        fs::{PermissionsExt, chown},
+        process::CommandExt,
+    },
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -8,6 +11,73 @@ use std::{
 };
 
 const LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{}}}"#;
+const FIXTURE_UID: u32 = 65534;
+const FIXTURE_GID: u32 = 65534;
+
+fn updater() -> Command {
+    let binary = std::env::var_os("NIXOS_UPDATE_CLI_FIXTURE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_nixos-update").into());
+    Command::new(binary)
+}
+
+fn running_as_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn rerun_unprivileged(test: &str) -> bool {
+    if !running_as_root() {
+        return false;
+    }
+
+    // The target directory may be inside a private root home. Stage only the
+    // executables in a temporary directory accessible to the fixture user.
+    let staging = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let test_binary = staging.path().join("cli-tests");
+    let updater_binary = staging.path().join("nixos-update");
+    fs::copy(std::env::current_exe().unwrap(), &test_binary).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_nixos-update"), &updater_binary).unwrap();
+    for binary in [&test_binary, &updater_binary] {
+        fs::set_permissions(binary, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let workspace = staging.path();
+    chown(workspace, Some(FIXTURE_UID), Some(FIXTURE_GID)).unwrap();
+
+    let output = Command::new(&test_binary)
+        .args(["--exact", test])
+        .uid(FIXTURE_UID)
+        .gid(FIXTURE_GID)
+        .current_dir(workspace)
+        .env("HOME", workspace)
+        .env("TMPDIR", workspace)
+        .env("XDG_CONFIG_HOME", workspace)
+        .env("NIXOS_UPDATE_CLI_FIXTURE_BINARY", &updater_binary)
+        .output()
+        .expect("could not launch CLI fixture as an ordinary user");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "unprivileged CLI fixture {test} failed: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    true
+}
+
+#[test]
+fn production_cli_rejects_root() {
+    if running_as_root() {
+        let result = Command::new(env!("CARGO_BIN_EXE_nixos-update"))
+            .arg("--check")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("must run as an ordinary user"));
+    }
+}
 
 fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
     let output = Command::new("git")
@@ -37,6 +107,9 @@ fn initialize_checkout(repo: &Path) {
 
 #[test]
 fn check_no_changes_preserves_live_git_and_rejects_unknown_selector() {
+    if rerun_unprivileged("check_no_changes_preserves_live_git_and_rejects_unknown_selector") {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let repo = fixture.path().join("checkout with spaces");
     let bin = fixture.path().join("bin");
@@ -59,7 +132,7 @@ fn check_no_changes_preserves_live_git_and_rejects_unknown_selector() {
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&parent_path)))
             .unwrap();
     let cli = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nixos-update"));
+        let mut command = updater();
         command
             .env("XDG_STATE_HOME", &state)
             .env("PATH", &path)
@@ -150,6 +223,9 @@ exit 99
 fn updater_for_two_checkout_paths_contends_for_the_same_host_lock() {
     use fs2::FileExt;
     use std::os::unix::fs::OpenOptionsExt;
+    if rerun_unprivileged("updater_for_two_checkout_paths_contends_for_the_same_host_lock") {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let state = fixture.path().join("state");
     let state_root = state.join("nixos-update");
@@ -166,7 +242,7 @@ fn updater_for_two_checkout_paths_contends_for_the_same_host_lock() {
     for checkout in ["first", "second"] {
         let checkout = fixture.path().join(checkout);
         fs::create_dir(&checkout).unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_nixos-update"))
+        let result = updater()
             .args(["--no-commit", "--flake"])
             .arg(checkout)
             .env("XDG_STATE_HOME", &state)
@@ -181,7 +257,7 @@ fn updater_for_two_checkout_paths_contends_for_the_same_host_lock() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("host transaction lock"));
     }
     FileExt::unlock(&lock).unwrap();
-    let after_release = Command::new(env!("CARGO_BIN_EXE_nixos-update"))
+    let after_release = updater()
         .args(["--no-commit", "--flake"])
         .arg(fixture.path().join("second"))
         .env("XDG_STATE_HOME", &state)
@@ -212,6 +288,10 @@ fn detached_fixture() {
 
 #[test]
 fn updater_stops_for_detached_descendants_with_or_without_inherited_pipes() {
+    if rerun_unprivileged("updater_stops_for_detached_descendants_with_or_without_inherited_pipes")
+    {
+        return;
+    }
     for keep_pipes in [true, false] {
         let fixture = tempfile::tempdir().unwrap();
         let repo = fixture.path().join("checkout");
@@ -241,7 +321,7 @@ test -e "$NIXOS_UPDATE_DESCENDANT_TEST_STATE/descendant-ready"
         let path =
             std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&parent_path)))
                 .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_nixos-update"))
+        let output = updater()
             .args(["--check", "--flake"])
             .arg(&repo)
             .env("PATH", path)

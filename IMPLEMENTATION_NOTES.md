@@ -52,7 +52,7 @@ processes can act between observations and bypass both advisory locks. See
   with ordinary Nix trust, owner-run Git, selective build-only, a lock-only
   commit, an observed local push and a repeat run. No host activation was used.
 - The historical pre-remediation cross build established an aarch64 executable
-  format only. The reported Gitea run stopped at the Rust test step. A passing
+  format only. The reported Gitea runs stopped at the Rust test step. A passing
   native aarch64 package and test run is still pending.
   Fault tests cover representative transition boundaries. Exhaustive
   power-loss and filesystem fault coverage remains pending.
@@ -136,7 +136,14 @@ CLI's preflight guard before reaching the intended repository assertions.
 Both workflows run Cargo tests through the dev-shell `with-clean-git-env`
 command. The Nix package check uses the same cleanup before its tests. The
 runtime guard remains in effect, and an executable regression verifies that
-an explicit `GIT_DIR` override is still rejected. The remote rerun is pending.
+an explicit `GIT_DIR` override is still rejected.
+
+The next Gitea run passed the 48 Rust unit tests and reached the executable
+tests, where the runner's root UID triggered the intended CLI rejection. When
+Cargo runs as root, the executable fixtures now re-run under an ordinary UID
+using private temporary copies of the binaries. A separate assertion checks
+the production root rejection. All four executable tests passed locally from
+a root test process in an isolated user namespace. The remote rerun is pending.
 
 The maintainer confirmed GPLv3 as the project licence. The specification
 records that decision using the existing `GPL-3.0-or-later` designation in
