@@ -1411,8 +1411,7 @@ mod tests {
 
     #[test]
     fn default_update_commits_locally_without_an_upstream() {
-        let (repo, state_dir, _system, _, _, _, candidate, fake, paths, _, new, _) =
-            setup(false);
+        let (repo, state_dir, _system, _, _, _, candidate, fake, paths, _, new, _) = setup(false);
         let cli = Cli::try_parse_from(["nixos-update", "--host", "host"]).unwrap();
         let state = preflight(&SystemRunner, repo.path(), true, cli.pushes()).unwrap();
         let baseline = git::safety_snapshot(&SystemRunner, &state.root).unwrap();
@@ -1428,13 +1427,11 @@ mod tests {
             git::git_text(&SystemRunner, repo.path(), ["rev-parse", "HEAD"]).unwrap(),
             state.head
         );
-        assert!(
-            !fake
-                .calls
-                .borrow()
+        assert!(!fake.calls.borrow().iter().any(|call| {
+            call.args
                 .iter()
-                .any(|call| call.args.iter().any(|arg| arg == "push" || arg == "ls-remote"))
-        );
+                .any(|arg| arg == "push" || arg == "ls-remote")
+        }));
         assert!(!JournalStore::new(active).exists());
     }
 

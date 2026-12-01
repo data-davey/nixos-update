@@ -68,7 +68,9 @@ impl Cli {
             Mode::Check | Mode::DryRun | Mode::BuildOnly | Mode::Resume
         ) && (self.no_commit || self.no_push || self.push)
         {
-            return Err("--no-commit, --no-push and --push apply only to the normal update mode".into());
+            return Err(
+                "--no-commit, --no-push and --push apply only to the normal update mode".into(),
+            );
         }
         if self.mode() == Mode::Resume && !self.inputs.is_empty() {
             return Err("--input has no effect with --resume".into());
