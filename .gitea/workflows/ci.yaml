@@ -16,10 +16,10 @@ permissions:
 
 jobs:
   checks:
-    # Register a Gitea Runner with a `nix` host label and Nix with flakes enabled.
-    runs-on: nix
+    # All labels must be present on the Raspberry Pi Gitea Runner.
+    runs-on: [raspi, arm64, linux-arm64]
     steps:
-      - uses: builtin:checkout
+      - uses: https://github.com/taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
       - name: Format
         run: nix develop --command cargo fmt --check
       - name: Test
@@ -33,9 +33,9 @@ jobs:
 
   nixos-vm:
     if: github.event_name == 'workflow_dispatch' && inputs.run_vm_test
-    # This runner must also have the resources needed by the QEMU VM test.
-    runs-on: nix
+    # The current VM test is x86_64-only and needs a separate QEMU-capable runner.
+    runs-on: [nix, x86_64, qemu]
     steps:
-      - uses: builtin:checkout
+      - uses: https://github.com/taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
       - name: Run disposable NixOS integration test
         run: nix build --no-link .#nixos-vm-test

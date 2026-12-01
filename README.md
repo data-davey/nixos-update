@@ -71,17 +71,25 @@ result, and checks the system links and pushed lock file:
 nix build --no-link .#nixos-vm-test
 ```
 
-The VM test needs QEMU and virtualization support; it does not read, activate,
-or modify the machine's `/etc/nixos` configuration.
+The test guest runs NixOS. The machine running CI does not need to run NixOS;
+it needs Linux, Nix, and QEMU support. The test does not read, activate, or
+modify the runner's `/etc/nixos` configuration.
 
 CI workflows are provided for both hosting targets:
 
 - `.gitea/workflows/ci.yaml` runs under Gitea Actions. It requires Actions to be
-  enabled on the Gitea instance/repository and a registered Gitea Runner with a
-  `nix` host label, Nix flakes enabled, rustup, and Git available. Host jobs run
-  without container isolation, so the runner host must be trusted for this
-  repository. Its optional manual QEMU test needs resources to run the
-  disposable VM. This path does not use GitHub-hosted runners or their minutes.
+  enabled on the Gitea instance/repository and a registered Gitea Runner with
+  `raspi`, `arm64`, and `linux-arm64` labels, Nix flakes enabled, rustup, and
+  Git available. Gitea requires all listed `runs-on` labels to match. The runner
+  can be any supported Linux distribution; the labels select a host job, not a
+  NixOS machine. The workflow uses a pinned, Node-free checkout action so
+  it also works with Gitea Runner 6, which removed its old built-in checkout.
+  The action source is fetched from its public GitHub repository; jobs still run
+  on your Gitea Runner and use no GitHub-hosted runner minutes. Runner 6 also
+  requires Gitea 1.26.2 or newer. Host jobs run without container isolation, so
+  the runner host must be trusted for this repository. The optional manual VM
+  job is currently x86_64-only and requires a separate runner with `nix`,
+  `x86_64`, and `qemu` labels and resources to run the disposable VM.
 - `.github/workflows/ci.yml` runs under GitHub Actions with GitHub-hosted Ubuntu
   runners. It runs the same checks and offers the same optional manual QEMU
   test. GitHub Actions setup is only needed after moving the repository to

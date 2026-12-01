@@ -80,11 +80,13 @@ from the current files; do not recreate or discard application work.
   aarch64 builder or emulation is configured. The opt-in x86_64 NixOS VM test
   passes.
 - `.gitea/workflows/ci.yaml` runs format, test, Clippy, flake evaluation, and
-  the package build on pushes and pull requests. It uses Gitea Runner's built-in
-  checkout and expects a `nix` host label with Nix flakes, rustup, and Git
-  installed; the optional VM job also needs QEMU resources. The workflow has
-  not yet run on the maintainer's Gitea instance. Gitea Actions and a registered
-  runner must be enabled/configured there. It does not depend on GitHub Actions.
+  the package build on pushes and pull requests. It uses a pinned, Node-free
+  checkout action (Gitea Runner 6 removed `builtin:checkout`) and targets the
+  maintainer's `raspi`, `arm64`, `linux-arm64` runner. That host needs Nix flakes,
+  rustup, and Git. Its optional VM job is x86_64-only and targets a separate
+  runner labeled `nix`, `x86_64`, and `qemu`. The workflow has not yet run on
+  the maintainer's Gitea instance. Gitea Actions must be enabled there. It does
+  not use GitHub Actions runners.
 - `.github/workflows/ci.yml` provides the matching workflow for a future GitHub
   repository, using GitHub-hosted Ubuntu runners and the pinned checkout/Nix
   installer actions. Its VM test is also opt-in. Neither provider's workflow
