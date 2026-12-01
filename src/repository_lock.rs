@@ -1,6 +1,7 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -32,9 +33,15 @@ impl Drop for RepositoryLock {
 
 impl RepositoryLock {
     pub fn acquire(repo: &Path) -> Result<Self, LockError> {
-        let state_root = state_root()?;
-        ensure_private_dir(&state_root)?;
-        let lock_path = state_root.join(format!("{}.lock", repo_key(repo)));
+        let root = state_root(repo)?;
+        Self::acquire_file(root.join(format!("{}.lock", repo_key(repo))))
+    }
+
+    pub fn acquire_host(repo: &Path) -> Result<Self, LockError> {
+        Self::acquire_file(state_root(repo)?.join("host.lock"))
+    }
+
+    fn acquire_file(lock_path: PathBuf) -> Result<Self, LockError> {
         let file = open_private_file(&lock_path)?;
         file.try_lock_exclusive().map_err(|source| {
             if source.kind() == io::ErrorKind::WouldBlock {
@@ -67,19 +74,59 @@ impl RepositoryLock {
 }
 
 pub fn transaction_dir(repo: &Path) -> Result<PathBuf, LockError> {
-    let path = state_root()?.join(repo_key(repo));
-    ensure_private_dir(&path)?;
-    Ok(path)
+    let root = state_root(repo)?;
+    let failure = |source| LockError::StateDirectory {
+        path: root.clone(),
+        source,
+    };
+    for entry in fs::read_dir(&root).map_err(failure)? {
+        let entry = entry.map_err(failure)?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if name.len() == 64
+            && name.iter().all(u8::is_ascii_hexdigit)
+            && (!entry.file_type().map_err(failure)?.is_dir()
+                || fs::read_dir(entry.path())
+                    .map_err(failure)?
+                    .next()
+                    .is_some())
+        {
+            return Err(LockError::StateDirectory {
+                path: entry.path(),
+                source: io::Error::other(
+                    "legacy transaction state requires manual reconciliation before mutation",
+                ),
+            });
+        }
+    }
+    File::open(&root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(failure)?;
+    Ok(root.join("active"))
 }
 
-fn state_root() -> Result<PathBuf, LockError> {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
-        Ok(PathBuf::from(xdg).join("nixos-update"))
+fn state_root(repo: &Path) -> Result<PathBuf, LockError> {
+    let base = if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+        PathBuf::from(xdg)
     } else if let Some(home) = std::env::var_os("HOME") {
-        Ok(PathBuf::from(home).join(".local/state/nixos-update"))
+        PathBuf::from(home).join(".local/state")
     } else {
-        Err(LockError::MissingStateDirectory)
+        return Err(LockError::MissingStateDirectory);
+    };
+    let root = base.join("nixos-update");
+    if !base.is_absolute()
+        || root.starts_with(repo)
+        || base
+            .components()
+            .any(|segment| matches!(segment, std::path::Component::ParentDir))
+    {
+        return Err(LockError::StateDirectory {
+            path: root,
+            source: io::Error::other("state root must be absolute and outside the checkout"),
+        });
     }
+    ensure_private_dir(&root)?;
+    Ok(root)
 }
 
 fn repo_key(repo: &Path) -> String {
@@ -89,42 +136,64 @@ fn repo_key(repo: &Path) -> String {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), LockError> {
-    fs::create_dir_all(path).map_err(|source| LockError::StateDirectory {
-        path: path.to_path_buf(),
+    let error = |source| LockError::StateDirectory {
+        path: path.to_owned(),
         source,
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|source| {
-            LockError::StateDirectory {
-                path: path.to_path_buf(),
-                source,
+    };
+    let uid = unsafe { libc::geteuid() };
+    let root_owner = fs::metadata("/").map_err(error)?.uid();
+    let mut current = PathBuf::new();
+    for segment in path.components() {
+        current.push(segment);
+        let metadata = match fs::symlink_metadata(&current) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match DirBuilder::new().mode(0o700).create(&current) {
+                    Ok(()) => (),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(err) => return Err(error(err)),
+                }
+                fs::symlink_metadata(&current).map_err(error)?
             }
-        })?;
+            other => other.map_err(error)?,
+        };
+        let sticky_root = metadata.uid() == root_owner && metadata.mode() & 0o1000 != 0;
+        if !metadata.is_dir()
+            || metadata.uid() != root_owner && metadata.uid() != uid
+            || (metadata.mode() & 0o022 != 0 && !sticky_root)
+            || (current == path && (metadata.uid() != uid || metadata.mode() & 0o077 != 0))
+        {
+            return Err(error(io::Error::other(format!(
+                "unsafe state directory {}",
+                current.display()
+            ))));
+        }
     }
     Ok(())
 }
 
 fn open_private_file(path: &Path) -> Result<File, LockError> {
+    let error = |source| LockError::Acquire {
+        path: path.to_owned(),
+        source,
+    };
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|source| LockError::Acquire {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    #[cfg(unix)]
+        .map_err(error)?;
+    let metadata = file.metadata().map_err(error)?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|source| LockError::Acquire {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        return Err(error(io::Error::other(
+            "unsafe lock ownership, permissions or type",
+        )));
     }
     Ok(file)
 }
@@ -145,5 +214,32 @@ mod tests {
         ));
         drop(first);
         assert!(RepositoryLock::acquire_at(repo.path(), &state_root).is_ok());
+    }
+    #[test]
+    fn untrusted_state_symlinks_and_shared_lock_permissions_are_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let fixture = tempfile::tempdir().unwrap();
+        let target = fixture.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let alias = fixture.path().join("alias");
+        symlink(&target, &alias).unwrap();
+        assert!(ensure_private_dir(&alias).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let file = target.join("lock");
+        fs::write(&file, b"outside evidence").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = fixture.path().join("host.lock");
+        symlink(&file, &link).unwrap();
+        assert!(open_private_file(&link).is_err());
+        assert!(open_private_file(&file).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"outside evidence");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 }

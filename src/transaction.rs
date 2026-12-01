@@ -42,6 +42,37 @@ pub struct RequestedFlags {
 pub struct SystemSnapshot {
     pub current_system: Option<String>,
     pub system_profile: Option<String>,
+    pub current_closure: Option<PathBuf>,
+    pub profile_closure: Option<PathBuf>,
+    pub boot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+impl From<&fs::Metadata> for FileIdentity {
+    fn from(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            mode: metadata.mode(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockExchange {
+    pub original: FileIdentity,
+    pub candidate: FileIdentity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +94,18 @@ pub struct Journal {
     #[serde(default)]
     pub upstream_url: Option<String>,
     pub original_system: SystemSnapshot,
+    pub activated_system: Option<SystemSnapshot>,
+    pub switch_exit: Option<i32>,
+    pub failed_system: Option<SystemSnapshot>,
+    pub failure_summary: Option<String>,
+    pub original_index: Option<String>,
+    pub repository_id: Option<FileIdentity>,
+    pub original_lock_id: Option<FileIdentity>,
+    pub exchange: Option<LockExchange>,
+    pub endpoint_id: Option<FileIdentity>,
+    pub push_retryable: bool,
+    #[serde(default)]
+    pub push_process_quiescent: bool,
     pub flags: RequestedFlags,
     pub phase: Phase,
     #[serde(default)]
@@ -82,6 +125,10 @@ pub struct JournalStart {
     pub upstream_branch: Option<String>,
     pub upstream_url: Option<String>,
     pub original_system: SystemSnapshot,
+    pub original_index: Option<String>,
+    pub repository_id: Option<FileIdentity>,
+    pub original_lock_id: Option<FileIdentity>,
+    pub endpoint_id: Option<FileIdentity>,
     pub flags: RequestedFlags,
 }
 
@@ -89,8 +136,6 @@ pub struct JournalStart {
 pub enum JournalError {
     #[error("a transaction journal already exists; use --resume or recover it manually")]
     Existing,
-    #[error("orphaned transaction data exists at {0}; refusing to overwrite it")]
-    Orphaned(PathBuf),
     #[error("cannot access transaction state at {path}: {source}")]
     Io { path: PathBuf, source: io::Error },
     #[error("cannot serialize transaction journal: {0}")]
@@ -130,9 +175,7 @@ impl JournalStore {
     }
 
     pub fn exists(&self) -> bool {
-        self.journal_path.exists()
-            || self.original_lock_path.exists()
-            || self.candidate_lock_path.exists()
+        !matches!(fs::symlink_metadata(&self.directory), Err(error) if error.kind() == io::ErrorKind::NotFound)
     }
 
     pub fn create(
@@ -141,26 +184,26 @@ impl JournalStore {
         original_lock: &[u8],
         candidate_lock: &[u8],
     ) -> Result<Journal, JournalError> {
-        fs::create_dir_all(&self.directory).map_err(|source| self.io_error(source))?;
-        set_private_dir(&self.directory).map_err(|source| self.io_error(source))?;
-        if self.journal_path.exists() {
+        if self.exists() {
             return Err(JournalError::Existing);
         }
-        for path in [&self.original_lock_path, &self.candidate_lock_path] {
-            if path.exists() {
-                return Err(JournalError::Orphaned(path.clone()));
-            }
-        }
-        write_new_private(&self.original_lock_path, original_lock)
+        let parent = self.directory.parent().expect("active slot has a parent");
+        let staging = tempfile::Builder::new()
+            .prefix("staging-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in(parent)
             .map_err(|source| self.io_error(source))?;
-        write_new_private(&self.candidate_lock_path, candidate_lock)
+        let pending = Self::new(staging.path());
+        write_new_private(&pending.original_lock_path, original_lock)
+            .map_err(|source| self.io_error(source))?;
+        write_new_private(&pending.candidate_lock_path, candidate_lock)
             .map_err(|source| self.io_error(source))?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let journal = Journal {
-            schema_version: 1,
+            schema_version: 2,
             transaction_id: format!("{}-{now}", std::process::id()),
             repository: start.repository,
             original_head: start.original_head,
@@ -174,21 +217,46 @@ impl JournalStore {
             upstream_branch: start.upstream_branch,
             upstream_url: start.upstream_url,
             original_system: start.original_system,
+            activated_system: None,
+            switch_exit: None,
+            failed_system: None,
+            failure_summary: None,
+            original_index: start.original_index,
+            repository_id: start.repository_id,
+            original_lock_id: start.original_lock_id,
+            endpoint_id: start.endpoint_id,
+            exchange: None,
+            push_retryable: false,
+            push_process_quiescent: false,
             flags: start.flags,
             phase: Phase::Prepared,
             recovery_from: None,
             commit: None,
             push_destination: None,
         };
-        self.save(&journal)?;
+        pending.save(&journal)?;
+        checkpoint(Boundary::PublishRename).map_err(|source| self.io_error(source))?;
+        rename_with_flags(staging.path(), &self.directory, libc::RENAME_NOREPLACE)
+            .map_err(|source| self.io_error(source))?;
+        checkpoint(Boundary::PublishSync)
+            .and_then(|()| sync_dir(parent))
+            .map_err(|source| self.io_error(source))?;
         Ok(journal)
     }
 
     pub fn load(&self) -> Result<Journal, JournalError> {
+        validate_private(&self.directory, true).map_err(|source| self.io_error(source))?;
+        for path in [
+            &self.journal_path,
+            &self.original_lock_path,
+            &self.candidate_lock_path,
+        ] {
+            validate_private(path, false).map_err(|source| self.io_error(source))?;
+        }
         let bytes = fs::read(&self.journal_path).map_err(|source| self.io_error(source))?;
         let journal: Journal =
             serde_json::from_slice(&bytes).map_err(|e| JournalError::Corrupt(e.to_string()))?;
-        if journal.schema_version != 1 {
+        if journal.schema_version != 2 {
             return Err(JournalError::Corrupt(format!(
                 "unsupported schema version {}",
                 journal.schema_version
@@ -206,6 +274,20 @@ impl JournalStore {
                 )));
             }
         }
+        validate_evidence(&journal)?;
+        if !journal
+            .transaction_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+            || journal.transaction_id.is_empty()
+        {
+            return Err(JournalError::Corrupt(
+                "invalid transaction identifier".into(),
+            ));
+        }
+        sync_dir(&self.directory).map_err(|source| self.io_error(source))?;
+        sync_dir(self.directory.parent().expect("active slot has a parent"))
+            .map_err(|source| self.io_error(source))?;
         Ok(journal)
     }
 
@@ -221,14 +303,7 @@ impl JournalStore {
             journal.recovery_from = Some(old);
         }
         journal.phase = next;
-        if let Err(error) = self.save(journal) {
-            journal.phase = old;
-            if next == Phase::RecoveryRequired {
-                journal.recovery_from = None;
-            }
-            return Err(error);
-        }
-        Ok(())
+        self.save(journal)
     }
 
     pub fn resume_phase(&self, journal: &mut Journal) -> Result<Phase, JournalError> {
@@ -247,6 +322,15 @@ impl JournalStore {
     }
 
     pub fn save(&self, journal: &Journal) -> Result<(), JournalError> {
+        validate_evidence(journal)?;
+        #[cfg(test)]
+        if PHASE_WRITE_FAILURE.get() == Some(journal.phase) {
+            PHASE_WRITE_FAILURE.set(None);
+            return Err(self.io_error(io::Error::other(format!(
+                "injected journal write failure at {:?}",
+                journal.phase
+            ))));
+        }
         let bytes = serde_json::to_vec_pretty(journal)?;
         write_atomic(&self.journal_path, &bytes).map_err(|source| self.io_error(source))
     }
@@ -258,16 +342,21 @@ impl JournalStore {
                 to: Phase::Completed,
             });
         }
-        for path in [
-            &self.journal_path,
-            &self.original_lock_path,
-            &self.candidate_lock_path,
-        ] {
-            if path.exists() {
-                fs::remove_file(path).map_err(|source| self.io_error(source))?;
-            }
+        let parent = self.directory.parent().expect("active slot has a parent");
+        let retired = parent.join(format!("retired-{}", journal.transaction_id));
+        checkpoint(Boundary::RetireRename).map_err(|source| self.io_error(source))?;
+        rename_with_flags(&self.directory, &retired, libc::RENAME_NOREPLACE)
+            .map_err(|source| self.io_error(source))?;
+        checkpoint(Boundary::RetireSync)
+            .and_then(|()| sync_dir(parent))
+            .map_err(|source| self.io_error(source))?;
+        checkpoint(Boundary::RetireCleanup).map_err(|source| self.io_error(source))?;
+        let root = retired.join("built-system");
+        match fs::remove_file(root) {
+            Ok(()) => sync_dir(&retired).map_err(|source| self.io_error(source)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(self.io_error(error)),
         }
-        sync_dir(&self.directory).map_err(|source| self.io_error(source))
     }
 
     fn io_error(&self, source: io::Error) -> JournalError {
@@ -278,6 +367,49 @@ impl JournalStore {
     }
 }
 
+fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
+    let phase = journal.recovery_from.unwrap_or(journal.phase);
+    let after_activation = matches!(
+        phase,
+        Phase::Activated
+            | Phase::CommitStarted
+            | Phase::Committed
+            | Phase::PushStarted
+            | Phase::Pushed
+            | Phase::Completed
+    );
+    let verified_switch = journal.switch_exit == Some(0)
+        && journal.built_closure.as_ref().is_some_and(|closure| {
+            journal.activated_system.as_ref().is_some_and(|system| {
+                system.current_closure.as_ref() == Some(closure)
+                    && system.profile_closure.as_ref() == Some(closure)
+                    && system.boot_id.is_some()
+                    && system.boot_id == journal.original_system.boot_id
+                    && system.current_system.is_some()
+                    && system.system_profile.is_some()
+            })
+        });
+    let requires_commit = matches!(phase, Phase::Committed | Phase::PushStarted | Phase::Pushed)
+        || (phase == Phase::Completed && !journal.flags.no_commit);
+    let invalid_recovery = (journal.phase == Phase::RecoveryRequired)
+        != journal.recovery_from.is_some()
+        || journal.recovery_from.is_some_and(|phase| {
+            matches!(
+                phase,
+                Phase::RecoveryRequired | Phase::Completed | Phase::Aborted
+            )
+        });
+    if invalid_recovery
+        || (after_activation && !verified_switch)
+        || (requires_commit && journal.commit.is_none())
+    {
+        return Err(JournalError::Corrupt(
+            "phase evidence is incomplete or inconsistent".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn allowed(from: Phase, to: Phase) -> bool {
     use Phase::*;
     if to == RecoveryRequired {
@@ -285,18 +417,14 @@ fn allowed(from: Phase, to: Phase) -> bool {
     }
     matches!(
         (from, to),
-        (Prepared, LockInstallStarted)
-            | (Prepared, BuildStarted)
-            | (Prepared, RestoreStarted)
-            | (LockInstallStarted, LockInstalled)
-            | (LockInstalled, BuildStarted)
-            | (LockInstallStarted, RestoreStarted)
-            | (LockInstalled, RestoreStarted)
-            | (BuildStarted, RestoreStarted)
-            | (RestoreStarted, Aborted)
+        (Prepared, BuildStarted)
+            | (Prepared, Aborted)
+            | (BuildStarted, Aborted)
             | (BuildStarted, Built)
-            | (Built, ActivationStarted)
-            | (Built, Completed)
+            | (Built, Aborted)
+            | (Built, LockInstallStarted)
+            | (LockInstallStarted, LockInstalled)
+            | (LockInstalled, ActivationStarted)
             | (ActivationStarted, Activated)
             | (Activated, CommitStarted)
             | (Activated, Completed)
@@ -308,12 +436,14 @@ fn allowed(from: Phase, to: Phase) -> bool {
     )
 }
 
-fn hash(bytes: &[u8]) -> String {
+pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
 fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
+        .mode(0o600)
         .write(true)
         .create_new(true)
         .open(path)?;
@@ -329,9 +459,53 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temp = NamedTempFile::new_in(directory)?;
     set_private_file(temp.as_file())?;
     temp.write_all(bytes)?;
+    checkpoint(Boundary::ManifestFileSync)?;
     temp.as_file().sync_all()?;
+    checkpoint(Boundary::ManifestRename)?;
     temp.persist(path).map_err(|e| e.error)?;
+    checkpoint(Boundary::ManifestDirectorySync)?;
     sync_dir(directory)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    ManifestFileSync,
+    ManifestRename,
+    ManifestDirectorySync,
+    PublishRename,
+    PublishSync,
+    RetireRename,
+    RetireSync,
+    RetireCleanup,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAULT: std::cell::Cell<Option<Boundary>> = const { std::cell::Cell::new(None) };
+    static PHASE_WRITE_FAILURE: std::cell::Cell<Option<Phase>> = const { std::cell::Cell::new(None) };
+    static INTERRUPT: std::cell::Cell<Option<Boundary>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_write_of(phase: Phase) {
+    PHASE_WRITE_FAILURE.set(Some(phase));
+}
+
+fn checkpoint(_boundary: Boundary) -> io::Result<()> {
+    #[cfg(test)]
+    if INTERRUPT.get() == Some(_boundary) {
+        // The isolated test subprocess kills itself at this exact boundary.
+        unsafe { libc::raise(libc::SIGKILL) };
+        unreachable!("SIGKILL cannot return");
+    }
+    #[cfg(test)]
+    if FAULT.get() == Some(_boundary) {
+        FAULT.set(None);
+        return Err(io::Error::other(format!(
+            "injected failure at {_boundary:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
@@ -347,13 +521,43 @@ fn set_private_file(file: &fs::File) -> io::Result<()> {
     Ok(())
 }
 
-fn set_private_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
+fn validate_private(path: &Path, directory: bool) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || if directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file() || metadata.nlink() != 1
+        }
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        return Err(io::Error::other(
+            "unsafe ownership, permissions or file type in journal",
+        ));
     }
     Ok(())
+}
+
+pub fn rename_with_flags(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // Both buffers remain live for the duration of the syscall.
+    let status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            flags,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 #[cfg(test)]
@@ -372,7 +576,7 @@ mod tests {
     #[test]
     fn journal_is_durable_restricted_and_round_trips_transition_state() {
         let dir = tempfile::tempdir().unwrap();
-        let store = JournalStore::new(dir.path());
+        let store = JournalStore::new(dir.path().join("active"));
         let mut journal = store
             .create(
                 JournalStart {
@@ -385,6 +589,10 @@ mod tests {
                     upstream_branch: Some("main".into()),
                     upstream_url: Some("file:///tmp/remote".into()),
                     original_system: SystemSnapshot::default(),
+                    original_index: None,
+                    repository_id: None,
+                    original_lock_id: None,
+                    endpoint_id: None,
                     flags: flags(),
                 },
                 b"old-lock",
@@ -392,12 +600,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.load().unwrap(), journal);
-        store
-            .transition(&mut journal, Phase::LockInstallStarted)
-            .unwrap();
-        store
-            .transition(&mut journal, Phase::LockInstalled)
-            .unwrap();
         store.transition(&mut journal, Phase::BuildStarted).unwrap();
         assert_eq!(store.load().unwrap().phase, Phase::BuildStarted);
         #[cfg(unix)]
@@ -421,7 +623,7 @@ mod tests {
             );
         }
         store.transition(&mut journal, Phase::Built).unwrap();
-        store.transition(&mut journal, Phase::Completed).unwrap();
+        store.transition(&mut journal, Phase::Aborted).unwrap();
         store.remove_completed(&journal).unwrap();
         assert!(!store.exists());
     }
@@ -429,7 +631,7 @@ mod tests {
     #[test]
     fn refuses_unsafe_transitions_and_corrupt_backups() {
         let dir = tempfile::tempdir().unwrap();
-        let store = JournalStore::new(dir.path());
+        let store = JournalStore::new(dir.path().join("active"));
         let mut journal = store
             .create(
                 JournalStart {
@@ -442,6 +644,10 @@ mod tests {
                     upstream_branch: None,
                     upstream_url: None,
                     original_system: SystemSnapshot::default(),
+                    original_index: None,
+                    repository_id: None,
+                    original_lock_id: None,
+                    endpoint_id: None,
                     flags: flags(),
                 },
                 b"old",
@@ -454,5 +660,184 @@ mod tests {
         ));
         fs::write(store.candidate_lock_path(), b"tampered").unwrap();
         assert!(matches!(store.load(), Err(JournalError::Corrupt(_))));
+    }
+    fn start() -> JournalStart {
+        JournalStart {
+            repository: "/fixture".into(),
+            original_head: "original".into(),
+            host: "fixture".into(),
+            branch: Some("main".into()),
+            upstream: None,
+            upstream_remote: None,
+            upstream_branch: None,
+            upstream_url: None,
+            original_system: SystemSnapshot::default(),
+            original_index: None,
+            repository_id: None,
+            original_lock_id: None,
+            endpoint_id: None,
+            flags: flags(),
+        }
+    }
+
+    #[test]
+    fn publication_faults_leave_either_no_active_slot_or_a_complete_journal() {
+        for (fault, published) in [
+            (Boundary::ManifestFileSync, false),
+            (Boundary::ManifestRename, false),
+            (Boundary::ManifestDirectorySync, false),
+            (Boundary::PublishRename, false),
+            (Boundary::PublishSync, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = JournalStore::new(dir.path().join("active"));
+            FAULT.set(Some(fault));
+            assert!(store.create(start(), b"original", b"candidate").is_err());
+            assert_eq!(store.exists(), published, "{fault:?}");
+            if published {
+                assert_eq!(store.load().unwrap().phase, Phase::Prepared);
+                assert!(matches!(
+                    store.create(start(), b"other", b"other"),
+                    Err(JournalError::Existing)
+                ));
+                assert_eq!(fs::read(store.original_lock_path()).unwrap(), b"original");
+                assert_eq!(fs::read(store.candidate_lock_path()).unwrap(), b"candidate");
+            } else {
+                store.create(start(), b"original", b"candidate").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_faults_leave_last_complete_revision_readable() {
+        for (fault, visible_phase) in [
+            (Boundary::ManifestFileSync, Phase::Prepared),
+            (Boundary::ManifestRename, Phase::Prepared),
+            (Boundary::ManifestDirectorySync, Phase::BuildStarted),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = JournalStore::new(dir.path().join("active"));
+            let mut journal = store.create(start(), b"original", b"candidate").unwrap();
+            FAULT.set(Some(fault));
+            assert!(store.transition(&mut journal, Phase::BuildStarted).is_err());
+            assert_eq!(store.load().unwrap().phase, visible_phase, "{fault:?}");
+            assert_eq!(fs::read(store.original_lock_path()).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn retirement_faults_preserve_one_complete_terminal_record() {
+        for (fault, active) in [
+            (Boundary::RetireRename, true),
+            (Boundary::RetireSync, false),
+            (Boundary::RetireCleanup, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = JournalStore::new(dir.path().join("active"));
+            let mut journal = store.create(start(), b"original", b"candidate").unwrap();
+            store.transition(&mut journal, Phase::Aborted).unwrap();
+            FAULT.set(Some(fault));
+            assert!(store.remove_completed(&journal).is_err());
+            assert_eq!(store.exists(), active, "{fault:?}");
+            let location = if active {
+                store
+            } else {
+                JournalStore::new(
+                    dir.path()
+                        .join(format!("retired-{}", journal.transaction_id)),
+                )
+            };
+            assert_eq!(location.load().unwrap(), journal);
+            assert_eq!(
+                fs::read(location.original_lock_path()).unwrap(),
+                b"original"
+            );
+            assert_eq!(
+                fs::read(location.candidate_lock_path()).unwrap(),
+                b"candidate"
+            );
+        }
+    }
+    #[test]
+    fn phase_requiring_switch_receipt_cannot_be_persisted_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().join("active"));
+        let mut journal = store.create(start(), b"original", b"candidate").unwrap();
+        journal.phase = Phase::ActivationStarted;
+        store.save(&journal).unwrap();
+        journal.switch_exit = Some(0);
+        assert!(matches!(
+            store.transition(&mut journal, Phase::Activated),
+            Err(JournalError::Corrupt(_))
+        ));
+        assert_eq!(store.load().unwrap().phase, Phase::ActivationStarted);
+    }
+    #[test]
+    #[ignore = "subprocess entry point for the journal interruption test"]
+    fn interrupted_journal_subprocess() {
+        let Some(active) = std::env::var_os("NIXOS_UPDATE_FAULT_TEST_ACTIVE") else {
+            return;
+        };
+        let store = JournalStore::new(PathBuf::from(active));
+        match std::env::var("NIXOS_UPDATE_FAULT_TEST_ACTION")
+            .unwrap()
+            .as_str()
+        {
+            "publish" => {
+                INTERRUPT.set(Some(Boundary::PublishSync));
+                store.create(start(), b"original", b"candidate").unwrap();
+            }
+            "intent" => {
+                let mut journal = store.load().unwrap();
+                INTERRUPT.set(Some(Boundary::ManifestDirectorySync));
+                store.transition(&mut journal, Phase::BuildStarted).unwrap();
+            }
+            "retire" => {
+                let journal = store.load().unwrap();
+                INTERRUPT.set(Some(Boundary::RetireSync));
+                store.remove_completed(&journal).unwrap();
+            }
+            scenario => panic!("unexpected scenario {scenario}"),
+        }
+        panic!("expected process interruption");
+    }
+
+    #[test]
+    fn journal_reopens_after_kill_at_publication_intent_and_retirement() {
+        use std::{os::unix::process::ExitStatusExt, process::Command};
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().join("active"));
+        let kill_at = |action: &str| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "transaction::tests::interrupted_journal_subprocess",
+                    "--ignored",
+                ])
+                .env("NIXOS_UPDATE_FAULT_TEST_ACTIVE", store.directory())
+                .env("NIXOS_UPDATE_FAULT_TEST_ACTION", action)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.signal(),
+                Some(libc::SIGKILL),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        };
+        kill_at("publish");
+        assert_eq!(store.load().unwrap().phase, Phase::Prepared);
+        kill_at("intent");
+        let mut journal = store.load().unwrap();
+        assert_eq!(journal.phase, Phase::BuildStarted);
+        assert_eq!(fs::read(store.candidate_lock_path()).unwrap(), b"candidate");
+        store.transition(&mut journal, Phase::Aborted).unwrap();
+        kill_at("retire");
+        assert!(!store.exists());
+        let archive = JournalStore::new(
+            dir.path()
+                .join(format!("retired-{}", journal.transaction_id)),
+        );
+        assert_eq!(archive.load().unwrap(), journal);
     }
 }

@@ -13,6 +13,10 @@ use command::{CommandRunner, CommandSpec, SystemRunner};
 
 fn main() {
     let cli = Cli::parse();
+    if let Err(error) = command::install_process_supervision() {
+        eprintln!("cannot initialize process supervision: {error}");
+        std::process::exit(3);
+    }
     let code = run(cli);
     std::process::exit(code);
 }
@@ -33,6 +37,18 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     };
+    let mutating = matches!(cli.mode(), cli::Mode::Update | cli::Mode::Resume);
+    let _host_lock = if mutating {
+        match repository_lock::RepositoryLock::acquire_host(&canonical_flake) {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                eprintln!("host transaction lock: {error}");
+                return 9;
+            }
+        }
+    } else {
+        None
+    };
     let _lock = match repository_lock::RepositoryLock::acquire(&canonical_flake) {
         Ok(lock) => lock,
         Err(error) => {
@@ -41,15 +57,34 @@ fn run(cli: Cli) -> i32 {
         }
     };
     let runner = SystemRunner;
-    if cli.mode() == cli::Mode::Resume {
-        let state_dir = match repository_lock::transaction_dir(&canonical_flake) {
-            Ok(path) => path,
+    let transaction_directory = if mutating {
+        match repository_lock::transaction_dir(&canonical_flake) {
+            Ok(path) => Some(path),
             Err(error) => {
-                eprintln!("recovery failed: {error}");
+                eprintln!("transaction state: {error}");
                 return 9;
             }
-        };
-        let store = transaction::JournalStore::new(&state_dir);
+        }
+    } else {
+        None
+    };
+    if cli.mode() == cli::Mode::Update {
+        let path = transaction_directory
+            .as_ref()
+            .expect("update has a transaction directory");
+        if transaction::JournalStore::new(path).exists() {
+            eprintln!(
+                "A transaction is pending at {}. Resume using its recorded checkout or follow README.md manual recovery.",
+                path.display()
+            );
+            return 9;
+        }
+    }
+    if cli.mode() == cli::Mode::Resume {
+        let state_dir = transaction_directory
+            .as_ref()
+            .expect("resume has a transaction directory");
+        let store = transaction::JournalStore::new(state_dir);
         let journal = match store.load() {
             Ok(journal) => journal,
             Err(error) => {
@@ -57,10 +92,36 @@ fn run(cli: Cli) -> i32 {
                 return 9;
             }
         };
+        if matches!(
+            journal.phase,
+            transaction::Phase::Completed | transaction::Phase::Aborted
+        ) {
+            if journal.repository != canonical_flake {
+                eprintln!(
+                    "terminal journal belongs to {}",
+                    journal.repository.display()
+                );
+                return 9;
+            }
+            return match store.remove_completed(&journal) {
+                Ok(()) => {
+                    println!("Retired the terminal transaction.");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    9
+                }
+            };
+        }
         let state = match git::preflight_resume(&runner, &canonical_flake, &journal) {
             Ok(state) => state,
             Err(error) => {
                 eprintln!("recovery preflight failed: {error}");
+                eprintln!(
+                    "{}",
+                    workflow::recovery_summary(&store, &journal, &workflow::SystemPaths::default())
+                );
                 return 9;
             }
         };
@@ -90,37 +151,32 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     };
-    let transaction_directory = if cli.mode() == cli::Mode::Update {
-        let state_dir = match repository_lock::transaction_dir(&state.root) {
-            Ok(path) => path,
-            Err(error) => {
-                eprintln!("preflight failed: {error}");
-                return 9;
-            }
-        };
-        let journal = transaction::JournalStore::new(&state_dir);
-        if cli.mode() == cli::Mode::Update && journal.exists() {
-            eprintln!("an interrupted transaction exists; use --resume or recover it manually");
-            return 9;
-        }
-        if cli.mode() == cli::Mode::Resume && !journal.exists() {
-            eprintln!("no interrupted transaction exists to resume");
-            return 9;
-        }
-        Some(state_dir)
-    } else {
-        None
-    };
+    if baseline.head != state.head || baseline.branch != state.branch {
+        eprintln!("Git changed during preflight");
+        return 9;
+    }
     println!(
-        "Preflight passed: {} (HEAD {})",
+        "Preflight passed for {:?}: {} (HEAD {})",
+        cli.mode(),
         state.root.display(),
         &state.head[..state.head.len().min(12)]
     );
-    let candidate = match nix::resolve(&runner, &state.root, &cli.inputs) {
+    let source = match nix::materialize(&runner, &state.root, &baseline.head) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("preflight failed: {error}");
+            return 3;
+        }
+    };
+    let candidate = match nix::resolve(&runner, &source.path().join("source"), &cli.inputs) {
         Ok(candidate) => candidate,
         Err(error) => {
             eprintln!("input resolution failed: {error}");
-            return 4;
+            return if matches!(error, nix::CandidateError::Selector(_)) {
+                2
+            } else {
+                4
+            };
         }
     };
     if let Err(error) = git::revalidate(
@@ -136,6 +192,12 @@ fn run(cli: Cli) -> i32 {
     if candidate.changes.is_empty() {
         println!("Inputs: no changes");
         return 0;
+    }
+    if matches!(cli.mode(), cli::Mode::Update | cli::Mode::BuildOnly) {
+        if let Err(error) = nix::verify_build_capabilities(&runner) {
+            eprintln!("preflight failed: {error}");
+            return 3;
+        }
     }
     println!("Input changes:");
     for change in &candidate.changes {
@@ -165,7 +227,15 @@ fn run(cli: Cli) -> i32 {
                     return 2;
                 }
             };
-            let closure = match nix::build_candidate(&runner, &state.root, &host, &candidate.path) {
+            println!("Target configuration: {}#{host}", state.root.display());
+            let closure = match nix::build_candidate(
+                &runner,
+                &state.root,
+                &baseline.head,
+                &host,
+                &candidate.path,
+                None,
+            ) {
                 Ok(path) => path,
                 Err(error) => {
                     eprintln!("build failed: {error}");
@@ -198,6 +268,7 @@ fn run(cli: Cli) -> i32 {
                     return 2;
                 }
             };
+            println!("Target configuration: {}#{host}", state.root.display());
             match workflow::run_update(
                 &runner,
                 &cli,
@@ -216,6 +287,34 @@ fn run(cli: Cli) -> i32 {
                 }
                 Err(error) => {
                     eprintln!("{error}");
+                    let store = transaction::JournalStore::new(
+                        transaction_directory.as_ref().expect("update has state"),
+                    );
+                    if let Ok(journal) = store.load() {
+                        eprintln!(
+                            "{}",
+                            workflow::recovery_summary(
+                                &store,
+                                &journal,
+                                &workflow::SystemPaths::default()
+                            )
+                        );
+                        let phase = journal.recovery_from.unwrap_or(journal.phase);
+                        if matches!(
+                            phase,
+                            transaction::Phase::Built
+                                | transaction::Phase::LockInstalled
+                                | transaction::Phase::Activated
+                                | transaction::Phase::Committed
+                                | transaction::Phase::Pushed
+                        ) || (phase == transaction::Phase::PushStarted && journal.push_retryable)
+                        {
+                            let checkout = canonical_flake.to_string_lossy().replace('\'', "'\\''");
+                            eprintln!(
+                                "After resolving the reported condition, run nixos-update --resume --flake '{checkout}'."
+                            );
+                        }
+                    }
                     error.exit_code()
                 }
             }

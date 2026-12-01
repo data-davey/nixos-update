@@ -18,16 +18,22 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - name: Format
         run: nix develop --command cargo fmt --check
       - name: Test
         run: nix develop --command cargo test --locked
+      - name: Test Rust MSRV
+        run: nix develop --command cargo +1.85.0 test --locked
       - name: Clippy
         run: nix develop --command cargo clippy --all-targets --locked -- -D warnings
       - name: Evaluate flake outputs
         run: nix flake check --no-build --all-systems
+      - name: Check real Nix source and GC behavior
+        run: nix develop --command cargo test --locked nix::tests -- --ignored
       - name: Build package
         run: nix build --no-link .#
 
@@ -35,7 +41,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.run_vm_test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - name: Run disposable NixOS integration test
         run: nix build --no-link .#nixos-vm-test

@@ -37,11 +37,14 @@ jobs:
           git init
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
 
-          AUTH=$(printf 'x-access-token:%s' "$CI_TOKEN" | base64 -w0)
+          NIXOS_UPDATE_CHECKOUT_AUTH="Authorization: Basic $(printf 'x-access-token:%s' "$CI_TOKEN" | base64 -w0)"
+          export NIXOS_UPDATE_CHECKOUT_AUTH
+          unset CI_TOKEN
 
-          git -c "http.extraHeader=Authorization: Basic $AUTH" \
+          git --config-env=http.extraHeader=NIXOS_UPDATE_CHECKOUT_AUTH \
             fetch --depth=1 origin "$GITHUB_SHA"
 
+          unset NIXOS_UPDATE_CHECKOUT_AUTH
           git checkout --detach FETCH_HEAD
 
       - name: Format
@@ -50,11 +53,17 @@ jobs:
       - name: Test
         run: nix develop --command cargo test --locked
 
+      - name: Test Rust MSRV
+        run: nix develop --command cargo +1.85.0 test --locked
+
       - name: Clippy
         run: nix develop --command cargo clippy --all-targets --locked -- -D warnings
 
       - name: Evaluate flake outputs
         run: nix flake check --no-build --all-systems
+
+      - name: Check real Nix source and GC behavior
+        run: nix develop --command cargo test --locked nix::tests -- --ignored
 
       - name: Build package
         run: nix build --no-link .#

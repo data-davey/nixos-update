@@ -75,6 +75,9 @@ impl Cli {
                 return Err(format!("invalid input name: {input:?}"));
             }
         }
+        if self.host.is_some() && matches!(self.mode(), Mode::Check | Mode::Resume) {
+            return Err("--host has no effect with --check or --resume".into());
+        }
         if let Some(host) = &self.host {
             if host.is_empty()
                 || host.contains('#')

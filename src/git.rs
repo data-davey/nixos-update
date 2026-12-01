@@ -62,15 +62,7 @@ pub fn safety_snapshot<R: CommandRunner>(
 ) -> Result<SafetySnapshot, PreflightError> {
     let head = git_text(runner, root, ["rev-parse", "HEAD"])?;
     let branch = optional_git_text(runner, root, ["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-    let index_path = git_text(runner, root, ["rev-parse", "--git-path", "index"])?;
-    let index_path = PathBuf::from(index_path);
-    let index_path = if index_path.is_absolute() {
-        index_path
-    } else {
-        root.join(index_path)
-    };
-    let index = fs::read(&index_path)
-        .map_err(|e| PreflightError::Git(format!("cannot read Git index: {e}")))?;
+    let index = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
     let lock = fs::read(root.join("flake.lock"))
         .map_err(|e| PreflightError::Git(format!("cannot read flake.lock: {e}")))?;
     Ok(SafetySnapshot {
@@ -90,15 +82,16 @@ pub fn revalidate<R: CommandRunner>(
 ) -> Result<(), RevalidationError> {
     let head = git_text(runner, root, ["rev-parse", "HEAD"])?;
     let branch = optional_git_text(runner, root, ["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-    let index_path = git_text(runner, root, ["rev-parse", "--git-path", "index"])?;
-    let index_path = PathBuf::from(index_path);
-    let index_path = if index_path.is_absolute() {
-        index_path
-    } else {
-        root.join(index_path)
-    };
-    let index = fs::read(index_path)
-        .map_err(|e| PreflightError::Git(format!("cannot read Git index: {e}")))?;
+    let index = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
+    let staged = git_bytes(
+        runner,
+        root,
+        ["diff-index", "--cached", "--name-only", "-z", &head, "--"],
+    )?;
+    if !staged.is_empty() {
+        return Err(RevalidationError::Conflict);
+    }
+    verify_source(runner, root, lock_may_be_modified)?;
     let lock = fs::read(root.join("flake.lock"))
         .map_err(|e| PreflightError::Git(format!("cannot read flake.lock: {e}")))?;
     let status = git_bytes(
@@ -141,6 +134,11 @@ pub fn preflight<R: CommandRunner>(
         path: flake.to_path_buf(),
         source,
     })?;
+    if has_git_overrides() {
+        return Err(PreflightError::Git(
+            "inherited Git environment overrides are unsupported".into(),
+        ));
+    }
     let git_root = git_text(runner, &root, ["rev-parse", "--show-toplevel"])?;
     let canonical_git_root =
         fs::canonicalize(git_root.trim()).map_err(|e| PreflightError::Git(e.to_string()))?;
@@ -175,6 +173,7 @@ pub fn preflight<R: CommandRunner>(
         return Err(PreflightError::Dirty);
     }
 
+    verify_source(runner, &root, false)?;
     let branch = optional_git_text(
         runner,
         &root,
@@ -199,13 +198,21 @@ pub fn preflight<R: CommandRunner>(
         let remote = optional_git_text(
             runner,
             &root,
-            ["config", "--get", &format!("branch.{branch_name}.remote")],
+            [
+                "config",
+                "--get-all",
+                &format!("branch.{branch_name}.remote"),
+            ],
         )?
         .ok_or(PreflightError::MissingUpstream)?;
         let merge = optional_git_text(
             runner,
             &root,
-            ["config", "--get", &format!("branch.{branch_name}.merge")],
+            [
+                "config",
+                "--get-all",
+                &format!("branch.{branch_name}.merge"),
+            ],
         )?
         .ok_or(PreflightError::MissingUpstream)?;
         let branch_name = merge
@@ -219,27 +226,13 @@ pub fn preflight<R: CommandRunner>(
         {
             return Err(PreflightError::MissingUpstream);
         }
-        let remote_url = git_text(runner, &root, ["remote", "get-url", &remote])
-            .map_err(|_| PreflightError::MissingUpstream)?;
-        if remote.starts_with('-')
-            || branch_name.starts_with('-')
-            || remote.is_empty()
-            || branch_name.is_empty()
-        {
-            return Err(PreflightError::Git(
-                "unsupported upstream ref format".into(),
-            ));
-        }
-        checked_git_interactive(
-            runner,
-            &root,
-            ["fetch", "--quiet", "--no-tags", "--", &remote, branch_name],
-        )?;
-        let fetched = git_text(runner, &root, ["rev-parse", "@{upstream}"])?;
-        if head != fetched {
+        git_text(runner, &root, ["check-ref-format", &merge])?;
+        let endpoint = push_endpoint(runner, &root, &remote)?;
+        let tip = remote_tip(runner, &root, &endpoint, branch_name)?;
+        if tip.as_deref() != Some(head.as_str()) {
             return Err(PreflightError::UpstreamMismatch);
         }
-        (Some(remote), Some(branch_name.to_owned()), Some(remote_url))
+        (Some(remote), Some(branch_name.to_owned()), Some(endpoint))
     } else {
         (None, None, None)
     };
@@ -266,6 +259,11 @@ pub fn preflight_resume<R: CommandRunner>(
     if root != journal.repository {
         return Err(PreflightError::NotRepositoryRoot(root));
     }
+    if has_git_overrides() {
+        return Err(PreflightError::Git(
+            "inherited Git environment overrides are unsupported".into(),
+        ));
+    }
     let git_root = git_text(runner, &root, ["rev-parse", "--show-toplevel"])?;
     let canonical_git_root =
         fs::canonicalize(git_root.trim()).map_err(|e| PreflightError::Git(e.to_string()))?;
@@ -282,6 +280,7 @@ pub fn preflight_resume<R: CommandRunner>(
         git_text(runner, &root, ["ls-files", "--error-unmatch", name])
             .map_err(|_| PreflightError::InvalidFlakeFile(name))?;
     }
+    verify_source(runner, &root, true)?;
     let head = git_text(runner, &root, ["rev-parse", "HEAD"])?;
     let branch = optional_git_text(
         runner,
@@ -310,14 +309,16 @@ pub fn preflight_resume<R: CommandRunner>(
             | Phase::LockInstallStarted
             | Phase::LockInstalled
             | Phase::BuildStarted
+            | Phase::Built
+            | Phase::Aborted
             | Phase::RestoreStarted
     );
     let lock_is_original = lock_hash == journal.original_lock_hash;
     let lock_is_candidate = lock_hash == journal.candidate_lock_hash;
     let valid_lock_for_phase = match phase {
-        Phase::Prepared => lock_is_original,
+        Phase::Prepared | Phase::BuildStarted | Phase::Built | Phase::Aborted => lock_is_original,
         Phase::LockInstallStarted | Phase::RestoreStarted => lock_is_original || lock_is_candidate,
-        Phase::LockInstalled | Phase::BuildStarted => lock_is_candidate,
+        Phase::LockInstalled => lock_is_candidate,
         _ => lock_is_candidate,
     };
     if !valid_lock_for_phase {
@@ -377,11 +378,16 @@ fn optional_git_text<R: CommandRunner, const N: usize>(
         .map_err(|e| PreflightError::Git(e.to_string()))?;
     if out.code == Some(0) {
         Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()))
-    } else {
+    } else if out.code == Some(1) || (args[0] == "rev-parse" && out.code == Some(128)) {
         Ok(None)
+    } else {
+        Err(PreflightError::Git(format!(
+            "git {} returned {:?}",
+            args[0], out.code
+        )))
     }
 }
-fn git_text<R: CommandRunner, const N: usize>(
+pub fn git_text<R: CommandRunner, const N: usize>(
     runner: &R,
     cwd: &Path,
     args: [&str; N],
@@ -401,28 +407,225 @@ fn git_bytes<R: CommandRunner, const N: usize>(
     if out.code == Some(0) {
         Ok(out.stdout)
     } else {
-        Err(PreflightError::Git(
-            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        ))
-    }
-}
-fn checked_git_interactive<R: CommandRunner, const N: usize>(
-    runner: &R,
-    cwd: &Path,
-    args: [&str; N],
-) -> Result<(), PreflightError> {
-    let spec = CommandSpec::new("git").args(args).cwd(cwd);
-    let out = runner
-        .run_interactive(&spec)
-        .map_err(|e| PreflightError::Git(e.to_string()))?;
-    if out.code == Some(0) {
-        Ok(())
-    } else {
-        Err(PreflightError::Git(format!(
-            "git fetch failed with status {:?}",
-            out.code
+        Err(PreflightError::Git(crate::command::redacted_diagnostics(
+            &out.stderr,
         )))
     }
+}
+pub fn push_endpoint<R: CommandRunner>(
+    runner: &R,
+    root: &Path,
+    remote: &str,
+) -> Result<String, PreflightError> {
+    let unsupported = || {
+        PreflightError::Git(
+        "push requires one canonical local bare repository with identical fetch and push URLs, without rewrites, mirror mode, or custom push hooks or helpers".into(),
+    )
+    };
+    let fetch = git_text(runner, root, ["remote", "get-url", "--all", remote])?;
+    let push = git_text(
+        runner,
+        root,
+        ["remote", "get-url", "--push", "--all", remote],
+    )?;
+    if fetch != push || fetch.contains(['\n', '\r']) {
+        return Err(unsupported());
+    }
+    if optional_git_text(runner, root, ["config", "--get-regexp", r"^url\."])?.is_some()
+        || optional_git_text(
+            runner,
+            root,
+            [
+                "config",
+                "--bool",
+                "--get",
+                &format!("remote.{remote}.mirror"),
+            ],
+        )?
+        .as_deref()
+            == Some("true")
+    {
+        return Err(unsupported());
+    }
+    for key in [
+        "core.hooksPath".to_owned(),
+        format!("remote.{remote}.receivepack"),
+        format!("remote.{remote}.uploadpack"),
+    ] {
+        if optional_git_text(runner, root, ["config", "--get", &key])?.is_some() {
+            return Err(unsupported());
+        }
+    }
+    if root.join(".git/hooks/pre-push").symlink_metadata().is_ok() {
+        return Err(unsupported());
+    }
+    let path = Path::new(&fetch);
+    if !path.is_absolute()
+        || fs::canonicalize(path).ok().as_deref() != Some(path)
+        || git_text(runner, path, ["rev-parse", "--is-bare-repository"])? != "true"
+    {
+        return Err(unsupported());
+    }
+    Ok(fetch)
+}
+
+pub fn remote_tip<R: CommandRunner>(
+    runner: &R,
+    _root: &Path,
+    endpoint: &str,
+    branch: &str,
+) -> Result<Option<String>, PreflightError> {
+    let full_ref = format!("refs/heads/{branch}");
+    let sandbox = tempfile::tempdir().map_err(|err| PreflightError::Git(err.to_string()))?;
+    let output = runner
+        .run(
+            &CommandSpec::new("git")
+                .args(["ls-remote", "--refs", "--", endpoint, &full_ref])
+                .cwd(sandbox.path())
+                .isolated_git(),
+        )
+        .map_err(|err| PreflightError::Git(err.to_string()))?;
+    if output.code != Some(0) {
+        return Err(PreflightError::Git(format!(
+            "git ls-remote returned {:?}",
+            output.code
+        )));
+    }
+    let result = String::from_utf8_lossy(&output.stdout);
+    let result = result.trim();
+    if result.is_empty() {
+        return Ok(None);
+    }
+    let (id, found) = result
+        .split_once('\t')
+        .ok_or_else(|| PreflightError::Git("invalid remote ref response".into()))?;
+    if found != full_ref
+        || !matches!(id.len(), 40 | 64)
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(PreflightError::Git("invalid remote ref response".into()));
+    }
+    Ok(Some(id.to_owned()))
+}
+
+fn has_git_overrides() -> bool {
+    std::env::vars_os().any(|(key, _)| {
+        let key = key.as_encoded_bytes();
+        key.starts_with(b"GIT_") && key != b"GIT_PAGER"
+    })
+}
+
+fn verify_source<R: CommandRunner>(
+    runner: &R,
+    root: &Path,
+    allow_lock: bool,
+) -> Result<(), PreflightError> {
+    let unsupported = || {
+        PreflightError::Git(
+            "unsupported Git layout, index entry, operation or source conversion".into(),
+        )
+    };
+    if has_git_overrides() || !fs::symlink_metadata(root.join(".git")).is_ok_and(|m| m.is_dir()) {
+        return Err(unsupported());
+    }
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+        "BISECT_START",
+        "objects/info/alternates",
+        "info/attributes",
+        "index.lock",
+        "shallow",
+        "info/grafts",
+    ] {
+        if root.join(".git").join(name).symlink_metadata().is_ok() {
+            return Err(unsupported());
+        }
+    }
+    if optional_git_text(
+        runner,
+        root,
+        [
+            "config",
+            "--get-regexp",
+            r"^(filter\.|core\.(worktree|attributesfile|fsmonitor)|extensions\.)",
+        ],
+    )?
+    .is_some()
+        || optional_git_text(
+            runner,
+            root,
+            ["config", "--bool", "--get", "core.sparseCheckout"],
+        )?
+        .as_deref()
+            == Some("true")
+        || optional_git_text(runner, root, ["config", "--bool", "--get", "core.autocrlf"])?
+            .is_some_and(|v| v != "false")
+    {
+        return Err(unsupported());
+    }
+    if !git_bytes(
+        runner,
+        root,
+        ["for-each-ref", "--format=%(refname)", "refs/replace/"],
+    )?
+    .is_empty()
+    {
+        return Err(unsupported());
+    }
+    let tags = git_bytes(runner, root, ["ls-files", "-v", "-z"])?;
+    if tags
+        .split(|b| *b == 0)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| !entry.starts_with(b"H "))
+    {
+        return Err(unsupported());
+    }
+    let entries = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
+    for entry in entries.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = std::str::from_utf8(entry).map_err(|_| unsupported())?;
+        let (fields, name) = entry.split_once('\t').ok_or_else(unsupported)?;
+        let mut fields = fields.split(' ');
+        let mode = fields.next().ok_or_else(unsupported)?;
+        let oid = fields.next().ok_or_else(unsupported)?;
+        if !matches!(mode, "100644" | "100755")
+            || fields.next() != Some("0")
+            || name
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".." | ".gitattributes"))
+        {
+            return Err(unsupported());
+        }
+        let path = root.join(name);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            || !fs::canonicalize(&path).is_ok_and(|canonical| canonical == path)
+        {
+            return Err(unsupported());
+        }
+        if allow_lock && name == "flake.lock" {
+            continue;
+        }
+        let actual = git_text(runner, root, ["hash-object", "--no-filters", "--", name])?;
+        if actual != oid {
+            return Err(PreflightError::Dirty);
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let executable = fs::metadata(&path)
+            .map_err(|_| unsupported())?
+            .permissions()
+            .mode()
+            & 0o100
+            != 0;
+        if executable != (mode == "100755") {
+            return Err(PreflightError::Dirty);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -454,7 +657,7 @@ mod tests {
     fn real_git_preflight_accepts_clean_repo_and_rejects_detached_head() {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::command::test_git_command()
                 .args(args)
                 .current_dir(dir.path())
                 .output()
@@ -488,7 +691,7 @@ mod tests {
     fn real_git_preflight_rejects_modified_staged_and_untracked_files() {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::command::test_git_command()
                 .args(args)
                 .current_dir(dir.path())
                 .output()
@@ -531,7 +734,7 @@ mod tests {
     fn mutating_preflight_requires_upstream_when_push_is_requested() {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::command::test_git_command()
                 .args(args)
                 .current_dir(dir.path())
                 .output()
@@ -562,7 +765,7 @@ mod tests {
         let local = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let run = |cwd: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::command::test_git_command()
                 .args(args)
                 .current_dir(cwd)
                 .output()
@@ -617,7 +820,7 @@ mod tests {
             Err(PreflightError::UpstreamMismatch)
         ));
         assert!(!local.path().join("advance").exists());
-        assert_ne!(
+        assert_eq!(
             git_text(&SystemRunner, local.path(), ["rev-parse", "HEAD"]).unwrap(),
             git_text(
                 &SystemRunner,
@@ -625,7 +828,7 @@ mod tests {
                 ["rev-parse", "HEAD@{upstream}"]
             )
             .unwrap(),
-            "fetch updates the tracking ref but does not move local HEAD"
+            "checking an upstream must leave the tracking ref untouched"
         );
     }
 
@@ -633,7 +836,7 @@ mod tests {
     fn revalidation_detects_external_worktree_changes_and_allows_only_candidate_lock() {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::command::test_git_command()
                 .args(args)
                 .current_dir(dir.path())
                 .output()
@@ -667,7 +870,7 @@ mod tests {
         let remote_dir = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let run = |cwd: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::command::test_git_command()
                 .args(args)
                 .current_dir(cwd)
                 .output()
@@ -711,9 +914,78 @@ mod tests {
             let s = self.0.borrow_mut().pop_front().unwrap();
             Ok(CommandOutput {
                 code: Some(0),
+                signal: None,
                 stdout: s.into_bytes(),
                 stderr: vec![],
             })
         }
+    }
+    #[test]
+    fn hidden_index_edit_and_distinct_pushurl_are_rejected() {
+        let repo = tempfile::tempdir().unwrap();
+        let endpoints = tempfile::tempdir().unwrap();
+        let invoke = |cwd: &Path, args: &[&str]| {
+            let result = SystemRunner
+                .run(
+                    &CommandSpec::new("git")
+                        .cwd(cwd)
+                        .args(args.iter().copied())
+                        .isolated_git(),
+                )
+                .unwrap();
+            assert_eq!(result.code, Some(0));
+        };
+        invoke(repo.path(), &["init", "-q", "-b", "main"]);
+        invoke(repo.path(), &["config", "user.name", "Test"]);
+        invoke(
+            repo.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        fs::write(repo.path().join("flake.nix"), "{}").unwrap();
+        fs::write(repo.path().join("flake.lock"), "{}").unwrap();
+        invoke(repo.path(), &["add", "flake.nix", "flake.lock"]);
+        invoke(repo.path(), &["commit", "-qm", "initial"]);
+        invoke(
+            repo.path(),
+            &["update-index", "--assume-unchanged", "flake.nix"],
+        );
+        fs::write(repo.path().join("flake.nix"), "hidden").unwrap();
+        assert!(
+            git_text(&SystemRunner, repo.path(), ["status", "--porcelain"])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(preflight(&SystemRunner, repo.path(), true, false).is_err());
+        invoke(
+            repo.path(),
+            &["update-index", "--no-assume-unchanged", "flake.nix"],
+        );
+        fs::write(repo.path().join("flake.nix"), "{}").unwrap();
+        for name in ["read.git", "write.git"] {
+            invoke(endpoints.path(), &["init", "-q", "--bare", name]);
+        }
+        let read = endpoints.path().join("read.git");
+        let write = endpoints.path().join("write.git");
+        invoke(
+            repo.path(),
+            &["remote", "add", "origin", read.to_str().unwrap()],
+        );
+        invoke(repo.path(), &["push", "-qu", "-u", "origin", "main"]);
+        invoke(
+            repo.path(),
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                write.to_str().unwrap(),
+            ],
+        );
+        assert!(preflight(&SystemRunner, repo.path(), true, true).is_err());
+        assert!(
+            remote_tip(&SystemRunner, repo.path(), write.to_str().unwrap(), "main")
+                .unwrap()
+                .is_none()
+        );
     }
 }

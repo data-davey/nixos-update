@@ -13,16 +13,27 @@ handle interruptions safely.
 
 ## Requirements
 
-- A NixOS system with Nix flakes enabled.
-- A flake directory that is the root of a Git repository and contains tracked
-  `flake.nix` and `flake.lock` files.
-- Git and `sudo` available to the user running the command.
-- For the default update-and-push workflow, a named branch with a configured
-  upstream and working Git authentication.
+- A NixOS system with flakes enabled, the local Nix daemon and a
+  `nixos-rebuild` that can switch an already-built system with `--store-path`.
+  The initial verification targets are Nix 2.34.9, Git 2.56.1 and
+  nixos-rebuild-ng 26.05. See the implementation notes for evidence and gaps.
+- A clean, ordinary Git checkout with tracked regular `flake.nix` and
+  `flake.lock` files and a version 7 lock graph. Sparse checkouts, linked
+  worktrees, submodules, files with Git content filters, hidden index entries
+  and ongoing Git operations are outside the supported subset. Mutable local
+  flake inputs are rejected. Locked paths directly in the Nix store are allowed.
+- An ordinary user who can replace the lock in the checkout and invoke the
+  system's trusted `nixos-rebuild` through sudo. The checkout and private state
+  directory must share a local Linux filesystem with rename exchange and directory
+  sync support. Use a writable checkout if `/etc/nixos` is root-owned.
+- Push mode requires an existing upstream branch on a canonical local bare
+  repository, with the same single fetch and push path. For SSH or HTTPS
+  upstreams, custom push hooks or custom transport helpers, use `--no-push` and
+  push manually. `--no-commit` and `--no-push`
+  work without a remote.
 
-Run the command as an ordinary user. It uses `sudo` only for NixOS activation;
-do not run the whole program as root. A full update requires a clean working
-tree and the local branch must match its upstream before it changes anything.
+Use one designated updater account and the same state directory for updates
+and recovery. The flake, its inputs and local Git commit hooks must be trusted.
 
 ## Install
 
@@ -45,7 +56,7 @@ nix run .# -- --help
 
 ### With Cargo
 
-With Rust and Cargo installed, install from a checkout:
+With Rust 1.85 or newer and Cargo installed, install from a checkout:
 
 ```sh
 git clone https://git.example.org/OWNER/nixos-update.git
@@ -60,7 +71,7 @@ Replace the example repository address with the project's current clone URL.
 By default, `nixos-update` uses `/etc/nixos` and the local hostname as the
 NixOS configuration name. It updates all flake inputs, builds and activates
 that configuration, commits `flake.lock`, and pushes the commit to the
-configured upstream:
+configured local upstream:
 
 ```sh
 nixos-update
@@ -118,43 +129,77 @@ exits successfully without building, committing, or pushing.
 
 ## Safety and recovery
 
-Before a new update, the program checks the Git repository, branch, upstream,
-working tree, and remote position. It refuses to proceed if it finds local
-changes, an unexpected branch or remote state, or an unfinished transaction.
-It does not stash or discard changes, merge or rebase branches, force-push, or
-automatically reboot. Candidate lock data and transaction state are kept
-outside the repository in a private per-user state directory.
+Both build modes evaluate a private Git snapshot with the candidate at
+`flake.lock`. A normal update builds and roots that closure before installing
+the candidate in the live checkout. The old lock is retained during
+installation. A build failure leaves the live lock intact. Activation is
+verified only after a successful switch exit and independent checks of both
+system targets. Activation verification does not report service health or reboot.
 
-Build-only and preview modes do not replace the live lock file or activate the
-system. A normal update builds first, then activates the built closure and
-checks the system links before committing. If a push fails after activation
-and commit, the local commit is retained; use `nixos-update --resume` to retry
-the pending push when recovery checks pass.
+Use a maintenance window for the checkout, system and upstream branch. Pause
+independent editors, Git clients, rebuilds and scheduled deployments. Advisory
+host and repository locks coordinate participating invocations under the same
+updater account and state directory. Other processes can change state between
+checks. The lock exchange preserves the displaced object for inspection, and
+Git push verifies the branch tip at the time of the read. The system, repository
+and upstream have separate side effects.
 
-Some interrupted operations cannot be retried safely. In particular, if an
-activation may have partially run or a commit's outcome is uncertain, resume
-stops for manual inspection rather than repeating the operation. Review the
-reported state, transaction journal, Git history, and NixOS generations before
-recovering. The standard system rollback command is:
+The active journal is under `$XDG_STATE_HOME/nixos-update/active` or
+`~/.local/state/nixos-update/active`. It includes the original and candidate
+locks and may include `displaced.lock` and a build GC root. Completed or aborted
+records are moved to `retired-<transaction-id>` under the same state root.
+A pending record blocks new mutating work, including from another checkout.
+Use the recorded checkout with `nixos-update --resume --flake PATH`. A safe
+push-only resume preserves the commit and skips build, switch and commit.
 
-```sh
-sudo nixos-rebuild switch --rollback
-```
+The updater tracks the direct child and Linux-adopted descendants. It allows a
+short grace period for descendants and output pipes to close after a command
+exits. If they remain open, or the direct child stays alive after cancellation,
+the command outcome is uncertain. The updater keeps the active transaction
+for manual inspection. An interrupted push also requires recorded process
+quiescence before resume can accept the expected remote tip. Processes handed
+off to a separate service manager are outside this check.
 
-Do not remove transaction state or restore a lock file until you have checked
-that doing so will not overwrite newer repository or system state. See
-[IMPLEMENTATION_NOTES.md](IMPLEMENTATION_NOTES.md) for the current recovery
-limits and verification record.
+### Manual recovery
+
+1. Pause other writers. Confirm that the previous updater and any switch or
+   hook children have stopped, including local receive hooks from a push. If
+   their status is unknown, keep the journal active and seek administrator
+   assistance. Copy the active state and current
+   `flake.lock` into private storage before making changes. Compare the journal
+   hashes, original, candidate, displaced file and actual live bytes.
+2. Inspect `git status`, the staged and unstaged diffs, and any existing commit
+   by immutable ID. Inspect both `/run/current-system` and
+   `/nix/var/nix/profiles/system`, the system generation list, logs and affected
+   services. Matching links alone cannot prove that a failed or interrupted switch
+   completed. If the previous generation is the intended recovery target,
+   confirm the target first, then use the system's supported rollback procedure
+   such as `sudo nixos-rebuild switch --rollback`. Verify the generation and
+   services afterwards.
+3. If retaining the previous system, restore the saved original lock only
+   under exclusive access, after confirming original branch, HEAD and index
+   and that the live lock still has exactly the transaction's candidate
+   bytes. Verify the original hash and permissions after restoring. If there
+   are unrelated changes or a third lock version, keep and compare all
+   versions. If retaining the candidate, verify any existing commit's parent,
+   paths and lock blob before deciding whether to commit `flake.lock` manually.
+4. Verify the intended push endpoint, full branch ref and tip independently.
+   If the intended commit is already the tip, record the result. If the
+   original ref still points at the expected base and the commit is verified,
+   push the exact commit ID to that full ref without force and re-read the tip.
+   Resolve missing or moved refs with the remote owner.
+5. When the system and repository have been reconciled and any remote work is
+   resolved, record the outcome. If you still need the built closure, establish
+   and verify a separate Nix GC root before moving the journal. Move the complete
+   active directory to a new private archive name under the same state root
+   while all updaters are stopped. Retain the original, candidate and displaced
+   files. Legacy or
+   unreadable state is also archived manually after reconciliation.
 
 ## Project status
 
-The project is an early release. Its package, automated tests, and disposable
-NixOS VM integration test have been exercised locally. The maintainer's own
-NixOS configuration has not been used for testing. Gitea and GitHub CI
-workflows are included; remote CI results depend on their respective runners
-and have not necessarily been validated. See
-[IMPLEMENTATION_NOTES.md](IMPLEMENTATION_NOTES.md) for current status and
-known limitations.
+See [IMPLEMENTATION_NOTES.md](IMPLEMENTATION_NOTES.md) for the test
+record and release gates. Keep activation testing in disposable NixOS guests.
 
 ## License
 
