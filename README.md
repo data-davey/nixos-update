@@ -11,6 +11,8 @@ new input revisions, builds the selected system, and switches to the exact
 Nix store path it built. After verifying the switch, it can commit
 `flake.lock` and push that commit to a supported upstream.
 
+**Note:** In current development. I'm still live testing on my systems to make sure its robust for a first release. Feedback welcome.
+
 ## Motivation
 
 The usual manual workflow runs `nix flake update`, then
