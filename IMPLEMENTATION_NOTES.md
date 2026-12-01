@@ -122,7 +122,7 @@ the project toolchain and a separate Rust 1.85.0 test. The native Gitea
 checks job targets `nix-arm64`, and the opt-in VM job targets
 `[nix, x86_64, qemu]`. The maintainer reported the native Gitea checks job
 passed, including the package build. Remote runs of the opt-in VM job and
-the GitHub workflow remain unverified.
+a passing GitHub workflow run remain unverified.
 
 The main Gitea checkout uses a read-only token through a per-command Git config
 environment variable, with no token in the Git argument list or saved config.
@@ -170,6 +170,14 @@ model an ordinary lock when their test filesystem returns that specific error.
 The fixture mode is compiled only into unit tests. The production updater
 still requires successful attribute inspection, with a separate regression
 covering rejection and preservation when inspection fails.
+
+The first reported GitHub Actions run passed the unit tests and failed two
+executable fixtures during Git preflight. An ambient Git LFS filter reproduced
+the error locally. The executable fixtures now use a private home and a Git
+wrapper that ignores machine and user configuration while preserving
+repository-local configuration. The fixture verifies that an ambient filter
+has no effect and that a filter configured in the checkout still causes the
+CLI to refuse it.
 
 The maintainer confirmed GPLv3 as the project licence. The specification
 records that decision using the existing `GPL-3.0-or-later` designation in

@@ -1,10 +1,11 @@
 use std::{
+    ffi::OsString,
     fs,
     os::unix::{
         fs::{PermissionsExt, chown},
         process::CommandExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -79,30 +80,84 @@ fn production_cli_rejects_root() {
     }
 }
 
-fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
-    let output = Command::new("git")
-        .current_dir(repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output.stdout
+struct FixtureCommands {
+    bin: PathBuf,
+    home: PathBuf,
+    path: OsString,
+    original_path: OsString,
 }
 
-fn initialize_checkout(repo: &Path) {
-    git(repo, &["init", "-q", "-b", "main"]);
-    git(repo, &["config", "user.name", "Fixture"]);
-    git(repo, &["config", "user.email", "fixture@example.invalid"]);
-    fs::write(repo.join("flake.nix"), "{}").unwrap();
-    fs::write(repo.join("flake.lock"), LOCK).unwrap();
-    git(repo, &["add", "flake.nix", "flake.lock"]);
-    git(repo, &["commit", "-qm", "fixture"]);
+impl FixtureCommands {
+    fn new(root: &Path) -> Self {
+        let bin = root.join("bin");
+        let home = root.join("home");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&home).unwrap();
+
+        // Apply Git's config overrides in the Git subprocess. The real CLI
+        // must still reject GIT_* overrides in its own environment.
+        let git = bin.join("git");
+        fs::write(
+            &git,
+            r#"#!/bin/sh
+export PATH="$NIXOS_UPDATE_FIXTURE_ORIGINAL_PATH"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let original_path = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin.clone()).chain(std::env::split_paths(&original_path)),
+        )
+        .unwrap();
+        Self {
+            bin,
+            home,
+            path,
+            original_path,
+        }
+    }
+
+    fn configure(&self, mut command: Command) -> Command {
+        command
+            .env("PATH", &self.path)
+            .env("NIXOS_UPDATE_FIXTURE_ORIGINAL_PATH", &self.original_path)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.home);
+        command
+    }
+
+    fn updater(&self) -> Command {
+        self.configure(updater())
+    }
+
+    fn git(&self, repo: &Path, args: &[&str]) -> Vec<u8> {
+        let output = self
+            .configure(Command::new("git"))
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn initialize_checkout(&self, repo: &Path) {
+        self.git(repo, &["init", "-q", "-b", "main", "--template="]);
+        self.git(repo, &["config", "user.name", "Fixture"]);
+        self.git(repo, &["config", "user.email", "fixture@example.invalid"]);
+        fs::write(repo.join("flake.nix"), "{}").unwrap();
+        fs::write(repo.join("flake.lock"), LOCK).unwrap();
+        self.git(repo, &["add", "flake.nix", "flake.lock"]);
+        self.git(repo, &["commit", "-qm", "fixture"]);
+    }
 }
 
 #[test]
@@ -112,13 +167,19 @@ fn check_no_changes_preserves_live_git_and_rejects_unknown_selector() {
     }
     let fixture = tempfile::tempdir().unwrap();
     let repo = fixture.path().join("checkout with spaces");
-    let bin = fixture.path().join("bin");
     let state = fixture.path().join("state");
-    for directory in [&repo, &bin, &state] {
+    for directory in [&repo, &state] {
         fs::create_dir(directory).unwrap();
     }
-    initialize_checkout(&repo);
-    let script = bin.join("nix");
+    let commands = FixtureCommands::new(fixture.path());
+    // Hosted runners can provide filters even for projects that do not use LFS.
+    fs::write(
+        commands.home.join(".gitconfig"),
+        "[filter \"lfs\"]\n    process = git-lfs filter-process\n",
+    )
+    .unwrap();
+    commands.initialize_checkout(&repo);
+    let script = commands.bin.join("nix");
     fs::write(
         &script,
         "#!/bin/sh\ntest \"$1 $2\" = 'flake update' || exit 91\ncp flake.lock \"$6\"\n",
@@ -126,16 +187,11 @@ fn check_no_changes_preserves_live_git_and_rejects_unknown_selector() {
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let initial_index = fs::read(repo.join(".git/index")).unwrap();
-    let initial_refs = git(&repo, &["show-ref"]);
-    let parent_path = std::env::var_os("PATH").unwrap();
-    let path =
-        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&parent_path)))
-            .unwrap();
+    let initial_refs = commands.git(&repo, &["show-ref"]);
     let cli = |args: &[&str]| {
-        let mut command = updater();
+        let mut command = commands.updater();
         command
             .env("XDG_STATE_HOME", &state)
-            .env("PATH", &path)
             .arg("--flake")
             .arg(&repo)
             .args(args);
@@ -157,12 +213,20 @@ fn check_no_changes_preserves_live_git_and_rejects_unknown_selector() {
         String::from_utf8_lossy(&git_override.stderr)
             .contains("inherited Git environment overrides are unsupported")
     );
+    commands.git(
+        &repo,
+        &["config", "filter.fixture.process", "fixture-filter"],
+    );
+    let local_filter = cli(&["--check"]).output().unwrap();
+    assert_eq!(local_filter.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&local_filter.stderr).contains("unsupported Git layout"));
+    commands.git(&repo, &["config", "--unset", "filter.fixture.process"]);
     let bad = cli(&["--check", "--input", "misspelled"]).output().unwrap();
     assert_eq!(bad.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("unsupported input selector"));
     assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), initial_index);
-    assert_eq!(git(&repo, &["show-ref"]), initial_refs);
+    assert_eq!(commands.git(&repo, &["show-ref"]), initial_refs);
     fs::write(
         &script,
         "#!/bin/sh\nprintf '%s\\n' 'https://fixture:very-secret@example.invalid' >&2\nexit 1\n",
@@ -295,13 +359,13 @@ fn updater_stops_for_detached_descendants_with_or_without_inherited_pipes() {
     for keep_pipes in [true, false] {
         let fixture = tempfile::tempdir().unwrap();
         let repo = fixture.path().join("checkout");
-        let bin = fixture.path().join("bin");
         let state = fixture.path().join("state");
-        for directory in [&repo, &bin, &state] {
+        for directory in [&repo, &state] {
             fs::create_dir(directory).unwrap();
         }
-        initialize_checkout(&repo);
-        let script = bin.join("nix");
+        let commands = FixtureCommands::new(fixture.path());
+        commands.initialize_checkout(&repo);
+        let script = commands.bin.join("nix");
         let redirect = if keep_pipes { "" } else { ">/dev/null 2>&1" };
         let script_bytes = format!(
             r#"#!/bin/sh
@@ -317,14 +381,10 @@ test -e "$NIXOS_UPDATE_DESCENDANT_TEST_STATE/descendant-ready"
         );
         fs::write(&script, script_bytes).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let parent_path = std::env::var_os("PATH").unwrap();
-        let path =
-            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&parent_path)))
-                .unwrap();
-        let output = updater()
+        let output = commands
+            .updater()
             .args(["--check", "--flake"])
             .arg(&repo)
-            .env("PATH", path)
             .env("XDG_STATE_HOME", &state)
             .env("NIXOS_UPDATE_DESCENDANT_TEST_STATE", &state)
             .env(
