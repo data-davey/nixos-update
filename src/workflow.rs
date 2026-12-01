@@ -43,6 +43,7 @@ pub struct SystemPaths {
     pub current_system: PathBuf,
     pub system_profile: PathBuf,
     boot_id: PathBuf,
+    lock_inspector: LockInspector,
 }
 
 impl Default for SystemPaths {
@@ -51,6 +52,7 @@ impl Default for SystemPaths {
             current_system: PathBuf::from("/run/current-system"),
             system_profile: PathBuf::from("/nix/var/nix/profiles/system"),
             boot_id: PathBuf::from("/proc/sys/kernel/random/boot_id"),
+            lock_inspector: LockInspector::Native,
         }
     }
 }
@@ -99,7 +101,7 @@ pub fn run_update<R: CommandRunner>(
         false,
     )?;
     let live = git_state.root.join("flake.lock");
-    let (live_file, original_lock) = open_lock(&live)?;
+    let (live_file, original_lock) = system_paths.lock_inspector.open(&live)?;
     if live_file.metadata()?.dev()
         != fs::metadata(
             transaction_directory
@@ -298,7 +300,10 @@ impl<R: CommandRunner> Transaction<'_, R> {
     fn check_original(&self, installed: bool) -> Result<(), WorkflowError> {
         self.check_repository_identity()?;
         if !installed {
-            let (file, bytes) = open_lock(&self.state.root.join("flake.lock"))?;
+            let (file, bytes) = self
+                .paths
+                .lock_inspector
+                .open(&self.state.root.join("flake.lock"))?;
             if hash(&bytes) != self.journal.original_lock_hash
                 || self.journal.original_lock_id.as_ref().is_some_and(|id| {
                     file.metadata()
@@ -351,7 +356,10 @@ impl<R: CommandRunner> Transaction<'_, R> {
             .exchange
             .as_ref()
             .ok_or_else(|| self.manual("missing candidate installation evidence"))?;
-        let (file, bytes) = open_lock(&self.state.root.join("flake.lock"))?;
+        let (file, bytes) = self
+            .paths
+            .lock_inspector
+            .open(&self.state.root.join("flake.lock"))?;
         if FileIdentity::from(&file.metadata()?) != exchange.candidate
             || hash(&bytes) != self.journal.candidate_lock_hash
         {
@@ -415,7 +423,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         }
         let live = self.state.root.join("flake.lock");
         let staged = self.store.directory().join("displaced.lock");
-        let (original, bytes) = open_lock(&live)?;
+        let (original, bytes) = self.paths.lock_inspector.open(&live)?;
         let metadata = original.metadata()?;
         if hash(&bytes) != self.journal.original_lock_hash {
             return Err(self.manual("live lock changed before staging"));
@@ -436,7 +444,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 file
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let (file, bytes) = open_lock(&staged).map_err(|_| {
+                let (file, bytes) = self.paths.lock_inspector.open(&staged).map_err(|_| {
                     self.manual(
                         "a previously staged lock is unsafe; preserve it for manual inspection",
                     )
@@ -461,6 +469,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_original(false)?;
         self.check_system(false)?;
         preserve_exchange(
+            self.paths.lock_inspector,
             &live,
             &staged,
             &exchange,
@@ -481,7 +490,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
             })?;
         let live = self.state.root.join("flake.lock");
         let staged = self.store.directory().join("displaced.lock");
-        let paths = ExchangePaths::open(&live, &staged)?;
+        let paths = ExchangePaths::open(self.paths.lock_inspector, &live, &staged)?;
         paths.verify(exchange, &self.journal.original_lock_hash, &self.journal.candidate_lock_hash)
             .map_err(|_| self.manual("lock write was interrupted; preserve and compare the live lock and both retained names"))?;
         self.check_original(true)?;
@@ -911,12 +920,13 @@ fn endpoint_identity(endpoint: impl AsRef<Path>) -> io::Result<FileIdentity> {
 }
 
 struct ExchangePaths {
+    inspector: LockInspector,
     live: File,
     staged: File,
 }
 
 impl ExchangePaths {
-    fn open(live: &Path, staged: &Path) -> io::Result<Self> {
+    fn open(inspector: LockInspector, live: &Path, staged: &Path) -> io::Result<Self> {
         let open_parent = |path: &Path| {
             File::options()
                 .read(true)
@@ -927,6 +937,7 @@ impl ExchangePaths {
                 )
         };
         Ok(Self {
+            inspector,
             live: open_parent(live)?,
             staged: open_parent(staged)?,
         })
@@ -938,8 +949,9 @@ impl ExchangePaths {
         original_hash: &str,
         candidate_hash: &str,
     ) -> io::Result<()> {
-        let (displaced, displaced_bytes) = open_at(&self.staged, c"displaced.lock")?;
-        let (installed, installed_bytes) = open_at(&self.live, c"flake.lock")?;
+        let (displaced, displaced_bytes) =
+            self.inspector.open_at(&self.staged, c"displaced.lock")?;
+        let (installed, installed_bytes) = self.inspector.open_at(&self.live, c"flake.lock")?;
         if FileIdentity::from(&displaced.metadata()?) != exchange.original
             || hash(&displaced_bytes) != original_hash
             || FileIdentity::from(&installed.metadata()?) != exchange.candidate
@@ -955,6 +967,7 @@ impl ExchangePaths {
 }
 
 fn preserve_exchange(
+    inspector: LockInspector,
     live: &Path,
     staged: &Path,
     exchange: &LockExchange,
@@ -962,8 +975,8 @@ fn preserve_exchange(
     candidate_hash: &str,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let paths = ExchangePaths::open(live, staged)?;
-    let (before, bytes) = open_at(&paths.live, c"flake.lock")?;
+    let paths = ExchangePaths::open(inspector, live, staged)?;
+    let (before, bytes) = inspector.open_at(&paths.live, c"flake.lock")?;
     if FileIdentity::from(&before.metadata()?) != exchange.original || hash(&bytes) != original_hash
     {
         return Err(io::Error::other(
@@ -985,57 +998,92 @@ fn preserve_exchange(
     paths.verify(exchange, original_hash, candidate_hash)
 }
 
-fn open_at(parent: &File, name: &std::ffi::CStr) -> io::Result<(File, Vec<u8>)> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockInspector {
+    Native,
+    #[cfg(test)]
+    Fixture,
+}
+
+impl LockInspector {
+    fn open_at(self, parent: &File, name: &std::ffi::CStr) -> io::Result<(File, Vec<u8>)> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.inspect(unsafe { File::from_raw_fd(fd) })
     }
-    inspect_lock(unsafe { File::from_raw_fd(fd) })
+
+    fn open(self, path: &Path) -> io::Result<(File, Vec<u8>)> {
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        self.inspect(file)
+    }
+
+    fn inspect(self, mut file: File) -> io::Result<(File, Vec<u8>)> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o7000 != 0
+            || metadata.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(io::Error::other(
+                "unsupported flake.lock type, ownership, link count or mode",
+            ));
+        }
+        let attributes = match self {
+            Self::Native => list_lock_attributes(&file),
+            #[cfg(test)]
+            Self::Fixture => list_lock_attributes(&file).or_else(|error| {
+                // The fixtures create ordinary locks on a private filesystem.
+                // Some builders cannot list xattrs at all. Exercise the rest
+                // of the transaction on those builders, retaining real checks
+                // for non-empty attributes and all other errors.
+                if error.raw_os_error() == Some(libc::EOPNOTSUPP) {
+                    Ok(0)
+                } else {
+                    Err(error)
+                }
+            }),
+        };
+        check_lock_attributes(attributes)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((file, bytes))
+    }
 }
 
-fn open_lock(path: &Path) -> io::Result<(File, Vec<u8>)> {
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    inspect_lock(file)
-}
-
-fn inspect_lock(mut file: File) -> io::Result<(File, Vec<u8>)> {
+fn list_lock_attributes(file: &File) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.mode() & 0o7000 != 0
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(io::Error::other(
-            "unsupported flake.lock type, ownership, link count or mode",
-        ));
-    }
     // A null buffer with length zero queries the size without reading xattr names.
     let attributes = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
     if attributes < 0 {
-        return Err(io::Error::other(format!(
-            "could not inspect flake.lock extended attributes: {}",
-            io::Error::last_os_error()
-        )));
+        return Err(io::Error::last_os_error());
     }
+    Ok(attributes as usize)
+}
+
+fn check_lock_attributes(attributes: io::Result<usize>) -> io::Result<()> {
+    let attributes = attributes.map_err(|error| {
+        io::Error::other(format!(
+            "could not inspect flake.lock extended attributes: {error}"
+        ))
+    })?;
     if attributes > 0 {
         return Err(io::Error::other(
             "flake.lock has extended attributes or an ACL",
         ));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok((file, bytes))
+    Ok(())
 }
 
 fn same_permissions(left: &Metadata, right: &Metadata) -> bool {
@@ -1258,6 +1306,7 @@ mod tests {
             current_system: system_root.join("current-system"),
             system_profile: system_root.join("profiles/system"),
             boot_id: system_root.join("boot_id"),
+            lock_inspector: LockInspector::Fixture,
         };
         fs::write(&paths.boot_id, "fixture-boot\n").unwrap();
         fs::create_dir_all(paths.system_profile.parent().unwrap()).unwrap();
@@ -2063,13 +2112,42 @@ mod tests {
     }
 
     #[test]
+    fn lock_metadata_policy_requires_successful_attribute_inspection() {
+        assert!(check_lock_attributes(Ok(0)).is_ok());
+        assert_eq!(
+            check_lock_attributes(Ok(1)).unwrap_err().to_string(),
+            "flake.lock has extended attributes or an ACL"
+        );
+        for errno in [libc::EOPNOTSUPP, libc::EACCES] {
+            let error =
+                check_lock_attributes(Err(io::Error::from_raw_os_error(errno))).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("could not inspect flake.lock extended attributes")
+            );
+        }
+    }
+
+    #[test]
     fn lock_inspection_rejects_extended_attributes_and_preserves_bytes() {
         use std::os::fd::AsRawFd;
 
         let directory = lock_fixture_directory();
         let lock = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         fs::write(lock.path(), b"original lock").unwrap();
-        assert!(open_lock(lock.path()).is_ok());
+        if let Err(error) = list_lock_attributes(lock.as_file()) {
+            assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP));
+            let error = LockInspector::Native.open(lock.path()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("could not inspect flake.lock extended attributes")
+            );
+            assert_eq!(fs::read(lock.path()).unwrap(), b"original lock");
+            return;
+        }
+        assert!(LockInspector::Native.open(lock.path()).is_ok());
         let attribute = b"fixture metadata";
         let result = unsafe {
             libc::fsetxattr(
@@ -2088,7 +2166,7 @@ mod tests {
             }
             panic!("could not set the fixture extended attribute: {error}");
         }
-        let error = open_lock(lock.path()).unwrap_err();
+        let error = LockInspector::Native.open(lock.path()).unwrap_err();
         assert_eq!(
             error.to_string(),
             "flake.lock has extended attributes or an ACL"
@@ -2111,6 +2189,7 @@ mod tests {
         fs::write(&live, b"outside editor").unwrap();
         assert!(
             preserve_exchange(
+                LockInspector::Fixture,
                 &live,
                 &staged,
                 &exchange,
@@ -2125,7 +2204,7 @@ mod tests {
         // Interleave the editor after observation and before the actual exchange.
         crate::transaction::rename_with_flags(&staged, &live, libc::RENAME_EXCHANGE).unwrap();
         assert!(
-            ExchangePaths::open(&live, &staged)
+            ExchangePaths::open(LockInspector::Fixture, &live, &staged)
                 .unwrap()
                 .verify(&exchange, &hash(b"original"), &hash(b"candidate"))
                 .is_err()

@@ -25,7 +25,9 @@ handle interruptions safely.
 - An ordinary user who can replace the lock in the checkout and invoke the
   system's trusted `nixos-rebuild` through sudo. The checkout and private state
   directory must share a local Linux filesystem with rename exchange and directory
-  sync support. Use a writable checkout if `/etc/nixos` is root-owned.
+  sync support. The updater must be able to list extended attributes on the lock
+  file and refuses locks with extended attributes or ACLs. Use a writable
+  checkout if `/etc/nixos` is root-owned.
 - Push mode requires an existing upstream branch on a canonical local bare
   repository, with the same single fetch and push path. For SSH or HTTPS
   upstreams, custom push hooks or custom transport helpers, use `--no-push` and

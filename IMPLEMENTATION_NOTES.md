@@ -163,6 +163,14 @@ local regression that verifies the original bytes remain intact on a
 filesystem with writable user extended attributes. Both CI package
 steps stream builder logs so the primary failure is visible in future runs.
 
+The ARM builder's streamed log identified an additional constraint. Listing
+the fixture lock's extended attributes returned `EOPNOTSUPP`. Forcing that
+result locally reproduced all 17 failures. The private workflow fixtures now
+model an ordinary lock when their test filesystem returns that specific error.
+The fixture mode is compiled only into unit tests. The production updater
+still requires successful attribute inspection, with a separate regression
+covering rejection and preservation when inspection fails.
+
 The maintainer confirmed GPLv3 as the project licence. The specification
 records that decision using the existing `GPL-3.0-or-later` designation in
 the Cargo manifest, Nix package and README. This resolves the licence-choice
