@@ -121,8 +121,9 @@ package uses the Rust toolchain from pinned nixpkgs. Both CI definitions run
 the project toolchain and a separate Rust 1.85.0 test. The native Gitea
 checks job targets `nix-arm64`, and the opt-in VM job targets
 `[nix, x86_64, qemu]`. The maintainer reported the native Gitea checks job
-passed, including the package build. Remote runs of the opt-in VM job and
-a passing GitHub workflow run remain unverified.
+passed, including the package build. The maintainer also reported a passing
+GitHub Actions checks job after the executable fixture fix. Remote runs of
+the opt-in NixOS VM jobs remain unverified.
 
 The main Gitea checkout uses a read-only token through a per-command Git config
 environment variable, with no token in the Git argument list or saved config.
