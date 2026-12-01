@@ -1,209 +1,301 @@
 # nixos-update
 
-`nixos-update` updates a Git-managed NixOS flake and keeps the running system,
-`flake.lock`, and Git history in step. Its normal workflow resolves updated
-flake inputs, builds the selected NixOS configuration, activates the exact
-closure it built, verifies activation, commits only `flake.lock`, and pushes
-that commit to the branch's configured upstream.
+[![GitHub CI](https://img.shields.io/badge/GitHub%20CI-workflow-2088ff?logo=githubactions)](.github/workflows/ci.yml)
+[![Releases](https://img.shields.io/badge/Release-GitHub-181717?logo=github)](https://github.com/data-davey/nixos-update/releases)
+[![Licence: GPL-3.0-or-later](https://img.shields.io/badge/Licence-GPL--3.0--or--later-blue)](COPYING)
 
-It is a local command line tool: it has no daemon, scheduler, cloud service, or
-telemetry. Nix and Git perform the update, build, activation, and version
-control operations; the program coordinates them and records enough state to
-handle interruptions safely.
+## Overview
 
-## Requirements
+`nixos-update` updates a Git-managed NixOS flake for one machine. It resolves
+new input revisions, builds the selected system, and switches to the exact
+Nix store path it built. After verifying the switch, it can commit
+`flake.lock` and push that commit to a supported upstream.
 
-- A NixOS system with flakes enabled, the local Nix daemon and a
-  `nixos-rebuild` that can switch an already-built system with `--store-path`.
-  The initial verification targets are Nix 2.34.9, Git 2.56.1 and
-  nixos-rebuild-ng 26.05. See the implementation notes for evidence and gaps.
-- A clean, ordinary Git checkout with tracked regular `flake.nix` and
-  `flake.lock` files and a version 7 lock graph. Sparse checkouts, linked
-  worktrees, submodules, files with Git content filters, hidden index entries
-  and ongoing Git operations are outside the supported subset. Mutable local
-  flake inputs are rejected. Locked paths directly in the Nix store are allowed.
-- An ordinary user who can replace the lock in the checkout and invoke the
-  system's trusted `nixos-rebuild` through sudo. The checkout and private state
-  directory must share a local Linux filesystem with rename exchange and directory
-  sync support. The updater must be able to list extended attributes on the lock
-  file and refuses locks with extended attributes or ACLs. Use a writable
-  checkout if `/etc/nixos` is root-owned.
-- Push mode requires an existing upstream branch on a canonical local bare
-  repository, with the same single fetch and push path. For SSH or HTTPS
-  upstreams, custom push hooks or custom transport helpers, use `--no-push` and
-  push manually. `--no-commit` and `--no-push`
-  work without a remote.
+## Motivation
 
-Use one designated updater account and the same state directory for updates
-and recovery. The flake, its inputs and local Git commit hooks must be trusted.
+The usual manual workflow runs `nix flake update`, then
+`sudo nixos-rebuild switch --flake .`, then commits and pushes the lock file.
+Each command does its part, but you have to keep track of which steps
+succeeded and which version each step used. If the build fails after
+`nix flake update`, your checkout already contains a new lock. If the
+switch succeeds and the commit fails, the running system can be ahead of
+Git. If the push fails, the new system and local commit can already be in
+place.
 
-## Install
+`nixos-update` is for when you repeat that workflow and want the same checks
+and recovery steps each time. It builds with the proposed lock in a private
+copy first, so a failed build leaves the live lock untouched. It activates
+that exact build and checks both system links before committing. Its journal
+records the points the update actually reached, so a recoverable push
+failure can be retried without rebuilding or switching again. The journal
+also gives you evidence to inspect when a failed step needs manual
+recovery.
 
-### From a Nix flake checkout
+## Features
 
-Clone the project and install its default package into your user profile:
+- Update all flake inputs or select individual inputs, including nested
+  inputs. See the lock graph changes before deciding whether to proceed.
+- Preview an update or build the candidate system while leaving the live
+  lock, Git state, and running system intact.
+- Switch to the built system and choose whether to leave the lock change
+  uncommitted, commit locally, or commit and push to a local bare upstream.
+- Resume a recorded update when the checkout, system, and any upstream
+  still match the state the journal requires.
+
+## Installation
+
+The flake supplies native packages for x86_64 and AArch64 Linux. On NixOS,
+enable the `nix-command` and `flakes` experimental features, then clone the
+source and install the default package into your user profile.
 
 ```sh
-git clone https://git.example.org/OWNER/nixos-update.git
+git clone https://git.taskcomply.com/data-davey/nixos-update.git
 cd nixos-update
-nix profile install .#
+nix profile add .#
+nixos-update --version
 ```
 
-The executable is then available as `nixos-update`. To try it without adding
-it to the profile, run it directly from the checkout:
+Use `nix build` to produce a local executable or `nix run` to invoke the
+flake app directly.
 
 ```sh
+nix build .#
+./result/bin/nixos-update --version
 nix run .# -- --help
 ```
 
-### With Cargo
-
-With Rust 1.85 or newer and Cargo installed, install from a checkout:
-
-```sh
-git clone https://git.example.org/OWNER/nixos-update.git
-cd nixos-update
-cargo install --path . --locked
-```
-
-Replace the example repository address with the project's current clone URL.
-
-## Use
-
-By default, `nixos-update` uses `/etc/nixos` and the local hostname as the
-NixOS configuration name. It updates all flake inputs, builds and activates
-that configuration, commits `flake.lock`, and pushes the commit to the
-configured local upstream:
+You can also build and install from the checkout with Cargo. `nix develop`
+provides Rustup and a linker, and Rustup selects the toolchain pinned in
+`rust-toolchain.toml`. If you already have a Rust toolchain (1.85 or newer)
+and a linker, you can run `cargo install --path . --locked` directly. Add
+Cargo's bin directory to your `PATH` if needed.
 
 ```sh
-nixos-update
+nix develop --command cargo install --path . --locked
 ```
 
-Start with a preview to see the candidate input changes and planned operations
-without changing the live lock file, Git state, or running system:
+For an actual update, run the tool as the ordinary user who owns or can
+write to the configuration checkout. You need Git, Nix with a local
+daemon, and permission to use system sudo to run
+`nixos-rebuild switch --store-path`. The updater uses the rebuild executable
+from the running NixOS system. Set up your Git commit identity for modes
+that commit. See [Safety](#safety) for checkout and filesystem requirements.
+
+## Quick start
+
+Run these from the root of your clean NixOS configuration checkout. The
+local hostname must match an entry in `nixosConfigurations`. The preview
+prints the candidate input changes and the default plan, which includes
+pushing. Run the second command when you're ready to activate and commit
+locally. It works with a GitHub or Gitea remote, or with no remote configured.
 
 ```sh
-nixos-update --dry-run
+nixos-update --flake . --dry-run
+nixos-update --flake . --no-push
 ```
 
-Common options:
+## Usage
 
-```text
---flake PATH       Flake directory (default: /etc/nixos)
---host NAME        NixOS configuration (default: local hostname)
---input NAME       Update only this input; repeat to select multiple inputs
---check            Report available input changes without changing the live lock
---dry-run          Preview changes and planned operations
---build-only       Build the candidate without activation or Git changes
---no-commit        Activate without committing or pushing
---no-push          Activate and commit locally without pushing
---resume           Resume a safely recoverable interrupted transaction
---help             Show command help
---version          Show the installed version
-```
+With no options, `nixos-update` uses `/etc/nixos` and the local hostname.
+It updates all inputs, activates the build, commits the lock, and pushes
+to the configured upstream. Push mode requires a local bare repository
+whose branch already points to the starting commit. Run the tool on the
+machine you intend to update. `--host` selects a flake output for that machine.
 
-Examples:
+| Option | Behaviour |
+| --- | --- |
+| `--flake PATH` | Use this Git repository root. Defaults to `/etc/nixos`. |
+| `--host NAME` | Select `nixosConfigurations.<NAME>`. Defaults to the local hostname. |
+| `--input NAME` | Update a locked input. Repeat to select multiple inputs. Use slash-separated names for nested inputs. Omit to update all inputs. |
+| `--check` | Report input changes, if any, without writing the live lock. |
+| `--dry-run` | Report input changes and, when there are changes, print the default update plan. It skips build and activation and does not validate the push destination. |
+| `--build-only` | Build the candidate system without installing the lock, activating, committing, or pushing. The output path has no persistent GC root from this command. |
+| `--no-commit` | Activate and leave the updated lock uncommitted. Also skips push. |
+| `--no-push` | Activate and commit locally. |
+| `--resume` | Continue a recoverable transaction using its recorded host and options. Use its original checkout and state directory. |
+| `-h`, `--help` | Show help. |
+| `-V`, `--version` | Show the installed version. |
+
+Choose at most one of `--check`, `--dry-run`, `--build-only`, and
+`--resume`. The two Git switches apply to the default update mode.
+`--host` is unavailable with `--check` and `--resume`, and `--input` is
+unavailable with `--resume`. A valid run with no input changes exits
+successfully without building, activating, committing, or pushing. A
+successful `--check` also exits zero when changes are available. Preview
+and check can fetch input metadata and write to Nix caches.
+
+From the configuration checkout, these are independent examples. Use
+`--input nixpkgs` when your lock has an input with that name.
 
 ```sh
-# Use a different flake directory and host configuration
-nixos-update --flake /srv/nixos --host workstation
-
-# Check all inputs, or selectively update one or more inputs
-nixos-update --flake /srv/nixos --check
-nixos-update --input nixpkgs --input home-manager --dry-run
-
-# Build an update without activating it
-nixos-update --build-only --host workstation
-
-# Activate but leave the lock change uncommitted
-nixos-update --no-commit
-
-# Activate and commit locally, leaving the push for later
-nixos-update --no-push
-
-# Continue an interrupted transaction when its state is unambiguous
-nixos-update --resume
+nixos-update --flake . --check
+nixos-update --flake . --input nixpkgs --build-only
+nixos-update --flake . --no-commit
+nixos-update --flake . --resume
 ```
 
-`--check`, `--dry-run`, `--build-only`, and `--resume` are separate modes and
-cannot be combined. `--no-commit` also disables pushing. A no-change result
-exits successfully without building, committing, or pushing.
+Run the last command only for an existing interrupted transaction. If you
+use an SSH or HTTPS upstream, run the update with `--no-push` and push the
+verified local commit through your usual Git workflow. After
+`--no-commit`, review and commit the modified lock before running another
+update.
 
-## Safety and recovery
+## Safety
 
-Both build modes evaluate a private Git snapshot with the candidate at
-`flake.lock`. A normal update builds and roots that closure before installing
-the candidate in the live checkout. The old lock is retained during
-installation. A build failure leaves the live lock intact. Activation is
-verified only after a successful switch exit and independent checks of both
-system targets. Activation verification does not report service health or reboot.
+### Supported checkouts and systems
 
-Use a maintenance window for the checkout, system and upstream branch. Pause
-independent editors, Git clients, rebuilds and scheduled deployments. Advisory
-host and repository locks coordinate participating invocations under the same
-updater account and state directory. Other processes can change state between
-checks. The lock exchange preserves the displaced object for inspection, and
-Git push verifies the branch tip at the time of the read. The system, repository
-and upstream have separate side effects.
+- Use a clean, full Git checkout with tracked regular `flake.nix` and
+  `flake.lock` at the repository root. Updates require a checked-out branch.
+  The lock graph must be version 7. Mutable local inputs are unsupported.
+  Locked paths directly in `/nix/store` are supported.
+- Linked worktrees, shallow and sparse checkouts, tracked symlinks,
+  submodules, hidden index entries, source filters or Git attributes, and
+  in-progress Git operations are unsupported. Inherited `GIT_*` environment
+  overrides other than `GIT_PAGER` are refused.
+- For activation, the checkout and private state directory must be on the
+  same local Linux filesystem with atomic rename exchange and directory
+  sync support. The lock must be owned by the updater, have a single hard
+  link, and allow inspection of extended attributes. Locks with extended
+  attributes, ACLs, or special mode bits are refused. The two system links
+  must resolve to the same closure before an update. Trust the flake, its
+  inputs, and any local Git hooks.
+- Automatic push supports one canonical absolute path to a local bare
+  repository, with identical fetch and push addresses and an existing
+  upstream branch at the starting commit. URL rewrites, mirror mode,
+  custom client push hooks, and transport helpers are unsupported.
 
-The active journal is under `$XDG_STATE_HOME/nixos-update/active` or
-`~/.local/state/nixos-update/active`. It includes the original and candidate
-locks and may include `displaced.lock` and a build GC root. Completed or aborted
-records are moved to `retired-<transaction-id>` under the same state root.
-A pending record blocks new mutating work, including from another checkout.
-Use the recorded checkout with `nixos-update --resume --flake PATH`. A safe
-push-only resume preserves the commit and skips build, switch and commit.
+### Safeguards and failure handling
 
-The updater tracks the direct child and Linux-adopted descendants. It allows a
-short grace period for descendants and output pipes to close after a command
-exits. If they remain open, or the direct child stays alive after cancellation,
-the command outcome is uncertain. The updater keeps the active transaction
-for manual inspection. An interrupted push also requires recorded process
-quiescence before resume can accept the expected remote tip. Processes handed
-off to a separate service manager are outside this check.
+The updater snapshots the committed source and builds with the candidate
+lock in that snapshot. Before replacing the live lock, it keeps the built
+closure alive with a Nix GC root and records the original and candidate locks.
+A build failure leaves the live lock in place. Once installation starts,
+the exchange can leave the old lock under `displaced.lock` in the journal.
 
-### Manual recovery
+Activation verification requires a successful switch exit, the same boot,
+and both `/run/current-system` and `/nix/var/nix/profiles/system` pointing
+to the built closure. Service health and booting a new generation are
+outside that check. After activation, the updater verifies the commit's
+parent, changed path, and lock contents. It uses a non-forced push and
+reads the upstream branch tip back to verify the result at that moment.
 
-1. Pause other writers. Confirm that the previous updater and any switch or
-   hook children have stopped, including local receive hooks from a push. If
-   their status is unknown, keep the journal active and seek administrator
-   assistance. Copy the active state and current
-   `flake.lock` into private storage before making changes. Compare the journal
-   hashes, original, candidate, displaced file and actual live bytes.
-2. Inspect `git status`, the staged and unstaged diffs, and any existing commit
-   by immutable ID. Inspect both `/run/current-system` and
-   `/nix/var/nix/profiles/system`, the system generation list, logs and affected
-   services. Matching links alone cannot prove that a failed or interrupted switch
-   completed. If the previous generation is the intended recovery target,
-   confirm the target first, then use the system's supported rollback procedure
-   such as `sudo nixos-rebuild switch --rollback`. Verify the generation and
-   services afterwards.
-3. If retaining the previous system, restore the saved original lock only
-   under exclusive access, after confirming original branch, HEAD and index
-   and that the live lock still has exactly the transaction's candidate
-   bytes. Verify the original hash and permissions after restoring. If there
-   are unrelated changes or a third lock version, keep and compare all
-   versions. If retaining the candidate, verify any existing commit's parent,
-   paths and lock blob before deciding whether to commit `flake.lock` manually.
-4. Verify the intended push endpoint, full branch ref and tip independently.
-   If the intended commit is already the tip, record the result. If the
-   original ref still points at the expected base and the commit is verified,
-   push the exact commit ID to that full ref without force and re-read the tip.
-   Resolve missing or moved refs with the remote owner.
-5. When the system and repository have been reconciled and any remote work is
-   resolved, record the outcome. If you still need the built closure, establish
-   and verify a separate Nix GC root before moving the journal. Move the complete
-   active directory to a new private archive name under the same state root
-   while all updaters are stopped. Retain the original, candidate and displaced
-   files. Legacy or
-   unreadable state is also archived manually after reconciliation.
+Use one updater account and state directory, and pause other writers
+during an update. The host and repository locks are advisory. Independent
+editors, Git clients, rebuilds, or deployments can still race the updater.
+The system, checkout, and upstream change in separate steps, so a failure
+can leave partial effects. A failed or interrupted switch requires
+inspection and may require a manual rollback. Processes handed off to
+a separate service manager are outside the updater's child-process
+tracking.
 
-## Project status
+Exit status identifies the failed stage. `2` is invalid usage or selection,
+`3` is preflight, `4` is input resolution, and `5` through `8` are build,
+activation, commit, and push failures respectively. `9` covers
+concurrency, transaction state, or recovery errors.
 
-See [IMPLEMENTATION_NOTES.md](IMPLEMENTATION_NOTES.md) for the test
-record and release gates. Keep activation testing in disposable NixOS guests.
+### Resume and manual recovery
 
-## License
+The active journal is in `$XDG_STATE_HOME/nixos-update/active`, or
+`~/.local/state/nixos-update/active` if `XDG_STATE_HOME` is unset. The state
+directory must be private and outside the checkout. A pending journal
+blocks new updates in that state directory, even from another checkout.
+Use `--resume` with the recorded checkout and the original updater account
+and state directory. Completed or aborted records are moved to
+`retired-<transaction-id>` under the same state root.
 
-This project is licensed under the GNU General Public License, version 3 or
-later. See [COPYING](COPYING) for the full license text.
+An interrupted switch or commit can have side effects even when the
+journal lacks a successful result. An interrupted push is recoverable
+only with sufficient recorded evidence, including that the sender and
+local receive processes stopped. If recovery is refused, follow these steps.
+
+1. Stop other writers and confirm that the previous updater and its
+   children, including switch processes and Git hooks, have stopped.
+   If their status is uncertain, leave the journal in place. Keep private
+   copies of the active state and live lock. Compare the journal hashes,
+   original lock, candidate lock, and any displaced lock against the live
+   bytes.
+2. Inspect `git status`, the staged and unstaged diffs, and any resulting
+   commit by ID. Check both system links, the NixOS generations, logs, and
+   affected services. Matching links alone cannot establish that an
+   interrupted switch succeeded. If reverting the system, verify the
+   intended generation before using the system's rollback procedure,
+   then check the active generation and services.
+3. Reconcile the lock with the system you intend to keep. Restore the
+   saved original lock only after checking the branch, HEAD, index, and
+   that the live lock still contains exactly the candidate bytes. Verify
+   the restored bytes and permissions. Preserve any unrelated edits or
+   third lock version for inspection. If keeping the candidate, verify
+   the parent, changed path, and lock blob of any existing commit before
+   deciding whether to commit manually.
+4. For a pending push, independently verify the destination, full branch
+   ref, and its tip. If the verified transaction commit is already the
+   tip, record the result. If the tip is still the expected base, push
+   the verified commit to that ref without force and check the tip again.
+   Resolve a missing or moved branch with the remote owner.
+5. Once the system, checkout, and any push are reconciled, record the
+   outcome. If you need to keep the built closure, establish a separate
+   Nix GC root first. With all updaters stopped, move the whole active
+   directory to a new private archive name under the same state root.
+   Retain all lock copies. Reconcile and archive legacy or unreadable
+   state manually as well.
+
+## Development
+
+From the project source checkout, enter the shell pinned by `flake.lock`.
+It provides Git, Rustup, a C toolchain, and the test wrapper. Rustup uses
+`rust-toolchain.toml`, and `--locked` uses the dependency versions in
+`Cargo.lock`.
+
+```sh
+nix develop
+cargo build --locked
+cargo run --locked -- --help
+```
+
+## Testing and CI
+
+[GitHub Actions](.github/workflows/ci.yml) and [Gitea
+Actions](.gitea/workflows/ci.yaml) run the same checks on pushes and pull
+requests. GitHub uses an Ubuntu runner and Gitea uses a native AArch64
+runner. The commands below run the same checks locally.
+
+```sh
+nix develop --command cargo fmt --check
+nix develop --command with-clean-git-env cargo test --locked
+nix develop --command with-clean-git-env cargo +1.85.0 test --locked
+nix develop --command cargo clippy --all-targets --locked -- -D warnings
+nix flake check --no-build --all-systems
+nix develop --command with-clean-git-env cargo test --locked nix::tests -- --ignored
+nix build -L --no-link .#
+```
+
+The test wrapper drops inherited Git overrides before starting fixtures.
+The separate real-Nix tests exercise source and garbage-collection
+behaviour using temporary stores.
+
+The opt-in x86_64 NixOS test boots a disposable QEMU guest. It checks
+build-only, interruption and resume after build and activation, the
+resulting switch and local bare-repository push, and a repeat run with no
+changes. To run it on either CI service, manually dispatch the workflow
+with `run_vm_test` enabled. On x86_64 Linux, use the following command.
+
+```sh
+nix build --no-link .#nixos-vm-test
+```
+
+See [IMPLEMENTATION_NOTES.md](IMPLEMENTATION_NOTES.md) for recorded
+verification and outstanding release checks.
+
+## Contributing
+
+Describe the workflow or failure your change addresses and include
+reproduction steps for bug reports. Run formatting, the locked tests,
+and Clippy from the development shell. For changes to lock handling,
+activation, or recovery, include a regression test for the affected
+failure boundary and use the disposable VM for switches. Keep the README
+and CLI help aligned with changes to options or supported behaviour.
+
+## Licence
+
+`nixos-update` is licensed under the GNU General Public License, version 3
+or later (GPL-3.0-or-later). See [COPYING](COPYING).
