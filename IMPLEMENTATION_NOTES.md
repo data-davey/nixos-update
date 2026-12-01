@@ -143,7 +143,16 @@ tests, where the runner's root UID triggered the intended CLI rejection. When
 Cargo runs as root, the executable fixtures now re-run under an ordinary UID
 using private temporary copies of the binaries. A separate assertion checks
 the production root rejection. All four executable tests passed locally from
-a root test process in an isolated user namespace. The remote rerun is pending.
+a root test process in an isolated user namespace.
+
+The subsequent Gitea run reached the native package build and reported
+workflow test failures. Locally, a symlinked `TMPDIR` reproduced a rejected
+mock closure and downstream missing-journal errors. The Nix package check
+now canonicalises `TMPDIR`, and the workflow fixtures use canonical system
+paths and a fixture-owned boot ID. The push-retry assertion reports the
+original workflow error if it fails before creating the journal. The full
+suite passed locally with a symlinked `TMPDIR`, and the x86_64 Nix package
+build passed. Confirmation on the remote runner is pending.
 
 The maintainer confirmed GPLv3 as the project licence. The specification
 records that decision using the existing `GPL-3.0-or-later` designation in

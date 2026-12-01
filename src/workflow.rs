@@ -42,6 +42,7 @@ pub enum WorkflowError {
 pub struct SystemPaths {
     pub current_system: PathBuf,
     pub system_profile: PathBuf,
+    boot_id: PathBuf,
 }
 
 impl Default for SystemPaths {
@@ -49,6 +50,7 @@ impl Default for SystemPaths {
         Self {
             current_system: PathBuf::from("/run/current-system"),
             system_profile: PathBuf::from("/nix/var/nix/profiles/system"),
+            boot_id: PathBuf::from("/proc/sys/kernel/random/boot_id"),
         }
     }
 }
@@ -817,7 +819,7 @@ fn read_system(paths: &SystemPaths) -> SystemSnapshot {
             .map(|p| p.to_string_lossy().into_owned()),
         current_closure: fs::canonicalize(&paths.current_system).ok(),
         profile_closure: fs::canonicalize(&paths.system_profile).ok(),
-        boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id").ok(),
+        boot_id: fs::read_to_string(&paths.boot_id).ok(),
     }
 }
 
@@ -1218,14 +1220,17 @@ mod tests {
         let baseline = git::safety_snapshot(&SystemRunner, &state.root).unwrap();
         let state_dir = tempfile::tempdir().unwrap();
         let system = tempfile::tempdir().unwrap();
-        let original_closure = system.path().join("old-system");
-        let new_closure = system.path().join("new-system");
+        let system_root = fs::canonicalize(system.path()).unwrap();
+        let original_closure = system_root.join("old-system");
+        let new_closure = system_root.join("new-system");
         create_closure(&original_closure);
         create_closure(&new_closure);
         let paths = SystemPaths {
-            current_system: system.path().join("current-system"),
-            system_profile: system.path().join("profiles/system"),
+            current_system: system_root.join("current-system"),
+            system_profile: system_root.join("profiles/system"),
+            boot_id: system_root.join("boot_id"),
         };
+        fs::write(&paths.boot_id, "fixture-boot\n").unwrap();
         fs::create_dir_all(paths.system_profile.parent().unwrap()).unwrap();
         symlink(&original_closure, &paths.current_system).unwrap();
         symlink(&original_closure, &paths.system_profile).unwrap();
@@ -1913,19 +1918,18 @@ mod tests {
         let receive_hook = bare.join("hooks/pre-receive");
         fs::write(&receive_hook, "#!/bin/sh\nexit 1\n").unwrap();
         fs::set_permissions(&receive_hook, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(
-            run_update(
-                &fake,
-                &cli,
-                &state,
-                &baseline,
-                &candidate,
-                "host",
-                &paths,
-                &state_dir.path().join("active")
-            )
-            .is_err()
-        );
+        let error = run_update(
+            &fake,
+            &cli,
+            &state,
+            &baseline,
+            &candidate,
+            "host",
+            &paths,
+            &state_dir.path().join("active"),
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 8, "{error}");
         let store = JournalStore::new(state_dir.path().join("active"));
         let journal = store.load().unwrap();
         assert_eq!(journal.phase, Phase::RecoveryRequired);

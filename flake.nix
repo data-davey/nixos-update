@@ -20,7 +20,11 @@
         cargoLock.lockFile = ./Cargo.lock;
         doCheck = doCheck;
         nativeCheckInputs = [ pkgs.git ];
-        preCheck = clearGitTestEnvironment;
+        preCheck = clearGitTestEnvironment + ''
+          # The fixtures compare canonical paths for closures and bare remotes.
+          TMPDIR="$(realpath -- "$TMPDIR")"
+          export TMPDIR
+        '';
         meta = {
           description = "Safely update a Git-managed NixOS flake";
           mainProgram = "nixos-update";
