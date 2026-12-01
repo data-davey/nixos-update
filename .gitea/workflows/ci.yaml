@@ -23,6 +23,8 @@ jobs:
     runs-on: nix-arm64
     steps:
       - uses: https://github.com/taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+        with:
+          token: ${{ secrets.GITEA_TOKEN }}
 
       - name: Format
         run: nix develop --command cargo fmt --check
