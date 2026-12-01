@@ -1,124 +1,160 @@
 # nixos-update
 
-`nixos-update` is a Rust CLI for updating a Git-managed NixOS flake. The
-application is under development; see [IMPLEMENTATION_NOTES.md](IMPLEMENTATION_NOTES.md)
-for the implemented stages and known limitations.
+`nixos-update` updates a Git-managed NixOS flake and keeps the running system,
+`flake.lock`, and Git history in step. Its normal workflow resolves updated
+flake inputs, builds the selected NixOS configuration, activates the exact
+closure it built, verifies activation, commits only `flake.lock`, and pushes
+that commit to the branch's configured upstream.
 
-## Development environment
+It is a local command line tool: it has no daemon, scheduler, cloud service, or
+telemetry. Nix and Git perform the update, build, activation, and version
+control operations; the program coordinates them and records enough state to
+handle interruptions safely.
 
-The repository supports both ordinary Cargo development with rustup and a
-reproducible Nix development shell. `rust-toolchain.toml` pins Rust 1.100.1 and
-selects the `clippy` and `rustfmt` components. The Nix flake lock pins the
-nixpkgs revision used by the shell.
+## Requirements
 
-### Nix
+- A NixOS system with Nix flakes enabled.
+- A flake directory that is the root of a Git repository and contains tracked
+  `flake.nix` and `flake.lock` files.
+- Git and `sudo` available to the user running the command.
+- For the default update-and-push workflow, a named branch with a configured
+  upstream and working Git authentication.
 
-With Nix flakes enabled, enter the default shell from the repository root:
+Run the command as an ordinary user. It uses `sudo` only for NixOS activation;
+do not run the whole program as root. A full update requires a clean working
+tree and the local branch must match its upstream before it changes anything.
+
+## Install
+
+### From a Nix flake checkout
+
+Clone the project and install its default package into your user profile:
 
 ```sh
-nix develop
+git clone https://git.example.org/OWNER/nixos-update.git
+cd nixos-update
+nix profile install .#
 ```
 
-The shell provides rustup, Git, and the Nix compiler/linker toolchain. Rustup
-reads the repository toolchain file and installs the pinned Rust components if
-they are not already present. The current Rust dependencies are Rust-only and
-need no additional system development libraries; the compiler toolchain
-provides the native linker and C runtime needed for compilation.
-
-### Cargo and rustup
-
-Install rustup, then run these commands from the repository root. Rustup uses
-`rust-toolchain.toml` automatically:
+The executable is then available as `nixos-update`. To try it without adding
+it to the profile, run it directly from the checkout:
 
 ```sh
-cargo test --locked
-cargo fmt --check
-cargo clippy --all-targets --locked -- -D warnings
-```
-
-To use a different local compiler without changing the project pin, install
-that toolchain and invoke it explicitly with `cargo +<version>`.
-
-### Build the application with Nix
-
-The flake exports the CLI as its default package and app:
-
-```sh
-nix build .#
 nix run .# -- --help
 ```
 
-From an x86_64 Linux builder, cross-compile the CLI for aarch64 with:
+### With Cargo
+
+With Rust and Cargo installed, install from a checkout:
 
 ```sh
-nix build --no-link .#packages.x86_64-linux.aarch64-cross
+git clone https://git.example.org/OWNER/nixos-update.git
+cd nixos-update
+cargo install --path . --locked
 ```
 
-This produces an aarch64 binary but does not run the aarch64 test executable.
-Run the regular Rust and Nix package tests on the native x86_64 package; build
-`.#packages.aarch64-linux.default` on a native or configured remote aarch64
-builder to test that native derivation.
+Replace the example repository address with the project's current clone URL.
 
-Git-backed flakes include tracked files in their source snapshot. Track new
-source files before using the Nix package output; ordinary Cargo commands use
-the working tree directly.
+## Use
 
-The end-to-end NixOS integration test is opt-in and runs in a disposable QEMU
-machine. It updates a temporary flake from a local Git input, activates the
-result, and checks the system links and pushed lock file:
+By default, `nixos-update` uses `/etc/nixos` and the local hostname as the
+NixOS configuration name. It updates all flake inputs, builds and activates
+that configuration, commits `flake.lock`, and pushes the commit to the
+configured upstream:
 
 ```sh
-nix build --no-link .#nixos-vm-test
+nixos-update
 ```
 
-The test guest runs NixOS. The machine running CI does not need to run NixOS;
-it needs Linux, Nix, and QEMU support. The test does not read, activate, or
-modify the runner's `/etc/nixos` configuration.
+Start with a preview to see the candidate input changes and planned operations
+without changing the live lock file, Git state, or running system:
 
-CI workflows are provided for both hosting targets:
+```sh
+nixos-update --dry-run
+```
 
-- `.gitea/workflows/ci.yaml` runs under Gitea Actions. It requires Actions to be
-  enabled on the Gitea instance/repository and a registered Gitea Runner with
-  `raspi`, `arm64`, and `linux-arm64` labels, Nix flakes enabled, rustup, and
-  Git available. Gitea requires all listed `runs-on` labels to match. The runner
-  can be any supported Linux distribution; the labels select a host job, not a
-  NixOS machine. The workflow uses a pinned, Node-free checkout action so
-  it also works with Gitea Runner 6, which removed its old built-in checkout.
-  The action source is fetched from its public GitHub repository; jobs still run
-  on your Gitea Runner and use no GitHub-hosted runner minutes. Runner 6 also
-  requires Gitea 1.26.2 or newer. Host jobs run without container isolation, so
-  the runner host must be trusted for this repository. The optional manual VM
-  job is currently x86_64-only and requires a separate runner with `nix`,
-  `x86_64`, and `qemu` labels and resources to run the disposable VM.
-- `.github/workflows/ci.yml` runs under GitHub Actions with GitHub-hosted Ubuntu
-  runners. It runs the same checks and offers the same optional manual QEMU
-  test. GitHub Actions setup is only needed after moving the repository to
-  GitHub; account usage limits and charges depend on GitHub's current plan and
-  usage.
+Common options:
 
-Neither workflow has yet been run on its hosting service.
+```text
+--flake PATH       Flake directory (default: /etc/nixos)
+--host NAME        NixOS configuration (default: local hostname)
+--input NAME       Update only this input; repeat to select multiple inputs
+--check            Report available input changes without changing the live lock
+--dry-run          Preview changes and planned operations
+--build-only       Build the candidate without activation or Git changes
+--no-commit        Activate without committing or pushing
+--no-push          Activate and commit locally without pushing
+--resume           Resume a safely recoverable interrupted transaction
+--help             Show command help
+--version          Show the installed version
+```
+
+Examples:
+
+```sh
+# Use a different flake directory and host configuration
+nixos-update --flake /srv/nixos --host workstation
+
+# Check all inputs, or selectively update one or more inputs
+nixos-update --flake /srv/nixos --check
+nixos-update --input nixpkgs --input home-manager --dry-run
+
+# Build an update without activating it
+nixos-update --build-only --host workstation
+
+# Activate but leave the lock change uncommitted
+nixos-update --no-commit
+
+# Activate and commit locally, leaving the push for later
+nixos-update --no-push
+
+# Continue an interrupted transaction when its state is unambiguous
+nixos-update --resume
+```
+
+`--check`, `--dry-run`, `--build-only`, and `--resume` are separate modes and
+cannot be combined. `--no-commit` also disables pushing. A no-change result
+exits successfully without building, committing, or pushing.
+
+## Safety and recovery
+
+Before a new update, the program checks the Git repository, branch, upstream,
+working tree, and remote position. It refuses to proceed if it finds local
+changes, an unexpected branch or remote state, or an unfinished transaction.
+It does not stash or discard changes, merge or rebase branches, force-push, or
+automatically reboot. Candidate lock data and transaction state are kept
+outside the repository in a private per-user state directory.
+
+Build-only and preview modes do not replace the live lock file or activate the
+system. A normal update builds first, then activates the built closure and
+checks the system links before committing. If a push fails after activation
+and commit, the local commit is retained; use `nixos-update --resume` to retry
+the pending push when recovery checks pass.
+
+Some interrupted operations cannot be retried safely. In particular, if an
+activation may have partially run or a commit's outcome is uncertain, resume
+stops for manual inspection rather than repeating the operation. Review the
+reported state, transaction journal, Git history, and NixOS generations before
+recovering. The standard system rollback command is:
+
+```sh
+sudo nixos-rebuild switch --rollback
+```
+
+Do not remove transaction state or restore a lock file until you have checked
+that doing so will not overwrite newer repository or system state. See
+[IMPLEMENTATION_NOTES.md](IMPLEMENTATION_NOTES.md) for the current recovery
+limits and verification record.
 
 ## Project status
 
-The implementation includes Git preflight and upstream comparison, candidate
-lock generation and graph diffs, isolated candidate builds, and a journaled
-update path that activates the exact built closure, verifies system symlinks,
-and commits/pushes only `flake.lock`. `--build-only`, `--no-commit`, and
-`--no-push` are implemented. `--resume` reconciles a built or already
-activated closure, safely restores the original lock after verified
-pre-activation interruptions, recognizes a commit written before its journal
-update, and retries a pending push after checking the local commit, active
-closure, configured remote URL, and remote tip. It does not rebuild or recommit
-a commit already observed in Git. Ambiguous activation outcomes and a commit
-phase where no commit can be observed remain fail-closed; consult
-`IMPLEMENTATION_NOTES.md` for recovery limits.
-
-The package build and its Rust tests pass under Nix, and the opt-in VM test has
-passed against a disposable NixOS guest. The maintainer's own NixOS
-configuration has not been tested. The Gitea Actions and GitHub Actions
-workflows are configured but have not yet run remotely. The Gitea workflow
-requires the runner described above. Some interrupted transaction phases
-remain fail-closed for manual recovery; see `IMPLEMENTATION_NOTES.md`.
+The project is an early release. Its package, automated tests, and disposable
+NixOS VM integration test have been exercised locally. The maintainer's own
+NixOS configuration has not been used for testing. Gitea and GitHub CI
+workflows are included; remote CI results depend on their respective runners
+and have not necessarily been validated. See
+[IMPLEMENTATION_NOTES.md](IMPLEMENTATION_NOTES.md) for current status and
+known limitations.
 
 ## License
 
