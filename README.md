@@ -4,45 +4,112 @@
 [![Releases](https://img.shields.io/badge/Release-GitHub-181717?logo=github)](https://github.com/data-davey/nixos-update/releases)
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/Licence-GPL--3.0--or--later-blue)](COPYING)
 
-## Overview
+**A safer way to update your NixOS system and keep its Git configuration in sync.**
 
-`nixos-update` is a recoverable, transactional update utility for a Git-managed NixOS flake on one machine. It resolves
-new input revisions, builds the selected system, and switches to the exact
-Nix store path it built. After verifying the switch, it commits
-`flake.lock` locally by default. Pushing to a supported upstream is opt-in.
+`nixos-update` is an open-source command-line tool, written in Rust, for
+people who manage their NixOS configuration using flakes and Git.
+It brings updating flake inputs, building the new system, activating it
+and committing the updated lock file together in one command:
 
-**Note:** In current development. I'm still live testing on my systems to make sure its robust for a first release. Feedback welcome.
+```sh
+nixos-update
+```
 
-## Motivation
+Unlike a conventional update sequence, it builds the proposed configuration
+**before changing your live `flake.lock`**. It then activates the exact
+system it built, verifies the switch and commits the lock file locally.
+If an update is interrupted, it retains evidence of what happened and can
+resume from supported recovery points.
 
-The usual manual workflow runs `nix flake update`, then
-`sudo nixos-rebuild switch --flake .`, then commits and pushes the lock file.
-Each command does its part, but you have to keep track of which steps
-succeeded and which version each step used. If the build fails after
-`nix flake update`, your checkout already contains a new lock. If the
-switch succeeds and the commit fails, the running system can be ahead of
-Git. If the push fails, the new system and local commit can already be in
-place.
+> **Project status:** Under active development and live testing on NixOS
+> systems ahead of the first release. Review the
+> [supported environments and limitations](#safety) before use.
 
-`nixos-update` is for when you repeat that workflow and want the same checks
-and recovery steps each time. It builds with the proposed lock in a private
-copy first, so a failed build leaves the live lock untouched. It activates
-that exact build and checks both system links before committing. Its journal
-records the points the update actually reached, so a recoverable push
-failure can be retried without rebuilding or switching again. The journal
-also gives you evidence to inspect when a failed step needs manual
-recovery.
+## The problem
 
-## Features
+NixOS makes system configuration declarative. A flake lock file pins the
+versions of its inputs, and Git records changes to your configuration.
+But updating a system and recording that update in Git are still separate
+operations.
 
-- Update all flake inputs or select individual inputs, including nested
-  inputs. See the lock graph changes before deciding whether to proceed.
-- Preview an update or build the candidate system while leaving the live
-  lock, Git state, and running system intact.
-- Switch to the built system and choose whether to leave the lock change
-  uncommitted, commit locally, or commit and push to a local bare upstream.
-- Resume a recorded update when the checkout, system, and any upstream
-  still match the state the journal requires.
+A typical manual update from your configuration repository looks like this:
+
+```sh
+nix flake update
+sudo nixos-rebuild switch --flake .
+git add flake.lock
+git commit -m 'Update flake inputs'
+```
+
+The commands work well individually. The problem is what happens when the
+sequence fails partway through:
+
+| What happens | What you are left with |
+| --- | --- |
+| The new system fails to build | Your lock file has changed, but your running system has not. |
+| Activation succeeds but the Git commit fails | Your running system uses inputs that have not been recorded in Git. |
+| An optional push fails | The system and local commit may be updated while the remote remains behind. |
+| The update is interrupted | You need to establish which operations actually completed before deciding what to do next. |
+
+NixOS generations are useful for system rollback, but rolling back a system
+does not automatically reconcile the lock file or Git history.
+`nixos-update` coordinates these operations and records their progress
+so that you do not have to reconstruct the update from scratch.
+
+## How it works
+
+```mermaid
+flowchart TD
+    A[Validate configuration and Git state] --> B[Resolve new inputs privately]
+    B --> C{Inputs changed?}
+    C -- No --> D[Exit without an update]
+    C -- Yes --> E[Build candidate system]
+    E --> F{Build succeeded?}
+    F -- No --> G[Stop: live lock unchanged]
+    F -- Yes --> H[Install candidate lock]
+    H --> I[Activate exact built system]
+    I --> J[Verify activation]
+    J --> K[Commit lock locally]
+```
+
+During a normal update, the tool maintains a private transaction journal
+and checks for unexpected changes to the repository and system. It
+stops rather than blindly repeating an operation whose outcome is uncertain.
+
+The result is a repeatable, build-first update process. It is not an atomic
+transaction across NixOS and Git: failures after installation or activation
+can still require manual recovery. See [Safety](#safety) for the boundaries
+of these guarantees.
+
+## What you can do
+
+| Goal | Command |
+| --- | --- |
+| Check whether input updates are available | `nixos-update --check` |
+| Preview the changes and update plan | `nixos-update --dry-run` |
+| Test whether the new system builds, without activating it | `nixos-update --build-only` |
+| Update, activate and commit locally | `nixos-update` |
+| Update just one input | `nixos-update --input nixpkgs` |
+| Activate but leave the lock uncommitted | `nixos-update --no-commit` |
+| Resume a recoverable interrupted update | `nixos-update --resume` |
+
+By default, the tool uses `/etc/nixos` and the local hostname. It does not
+push to a Git remote unless explicitly requested with `--push`, which
+currently supports local bare repositories only. For GitHub, Gitea or
+other SSH/HTTPS remotes, push the local commit using your usual Git workflow.
+
+## Is it right for you?
+
+The tool is intended for a **single NixOS machine with a clean, writable,
+Git-managed flake configuration**. It uses the installed Nix, Git and
+`nixos-rebuild` tools rather than replacing them. Run it as an ordinary user;
+only system activation requires sudo.
+
+It is not a package-by-package updater, a fleet deployment tool, an
+unattended update service or an automatic rollback/health-check system.
+The initial release deliberately supports a restricted set of Git and
+filesystem layouts. Read the [requirements](#supported-checkouts-and-systems)
+before performing a real update.
 
 ## Installation
 
@@ -85,15 +152,39 @@ that commit. See [Safety](#safety) for checkout and filesystem requirements.
 
 ## Quick start
 
-Run these from the root of your clean NixOS configuration checkout. The
-local hostname must match an entry in `nixosConfigurations`. The preview
-prints the candidate input changes and the default plan, without pushing.
-Run the second command when you're ready to activate and commit locally. It works with a GitHub or Gitea remote, or with no remote configured.
+After [installation](#installation), start by checking your NixOS
+configuration without changing the live lock or running system:
 
 ```sh
-nixos-update --flake . --dry-run
-nixos-update --flake .
+nixos-update --check
+nixos-update --dry-run
 ```
+
+If you want to test the new configuration before activating it:
+
+```sh
+nixos-update --build-only
+```
+
+When you are ready to update the system:
+
+```sh
+nixos-update
+```
+
+The normal update does not ask for confirmation (apart from native
+authentication prompts). It builds again as needed, activates the new
+system and commits `flake.lock` locally if successful. It does not push.
+
+These commands default to `/etc/nixos`. For another configuration checkout
+or a flake output whose name differs from your hostname:
+
+```sh
+nixos-update --flake ~/nixos-config --host workstation --dry-run
+```
+
+Use your actual checkout path and configuration name. Run the updater
+on the machine you intend to update, not on a remote deployment host.
 
 ## Usage
 
@@ -126,13 +217,11 @@ successfully without building, activating, committing, or pushing. A
 successful `--check` also exits zero when changes are available. Preview
 and check can fetch input metadata and write to Nix caches.
 
-From the configuration checkout, these are independent examples. Use
-`--input nixpkgs` when your lock has an input with that name.
+Additional examples (run independently from your configuration checkout):
+use `--input nixpkgs` only if your lock contains that input.
 
 ```sh
-nixos-update --flake . --check
 nixos-update --flake . --input nixpkgs --build-only
-nixos-update --flake . --no-commit
 nixos-update --flake . --resume
 ```
 
@@ -258,9 +347,11 @@ cargo run --locked -- --help
 ## Testing and CI
 
 [GitHub Actions](.github/workflows/ci.yml) and [Gitea
-Actions](.gitea/workflows/ci.yaml) run the same checks on pushes and pull
-requests. GitHub uses an Ubuntu runner and Gitea uses a native AArch64
-runner. The commands below run the same checks locally.
+Actions](.gitea/workflows/ci.yaml) define the same validation checks for
+pushes and pull requests. GitHub uses an Ubuntu runner and the Gitea
+workflow targets a native AArch64 runner. On a mirror, execution also
+requires Actions to be enabled and the relevant mirror event to be delivered.
+The commands below run the same checks locally.
 
 ```sh
 nix develop --command cargo fmt --check
