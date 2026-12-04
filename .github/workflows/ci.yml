@@ -21,7 +21,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - uses: NixOS/nix-installer-action@525a109640dd0e2661aece85cabc342927c86c4e # v23
+        with:
+          installer-version: "2.35.4"
+      - name: Report Nix version
+        run: nix --version
       - name: Format
         run: nix develop --command cargo fmt --check
       - name: Test
@@ -44,6 +48,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - uses: NixOS/nix-installer-action@525a109640dd0e2661aece85cabc342927c86c4e
+        with:
+          installer-version: "2.35.4"
+      - name: Report Nix version
+        run: nix --version
       - name: Run disposable NixOS integration test
         run: nix build --no-link .#nixos-vm-test
