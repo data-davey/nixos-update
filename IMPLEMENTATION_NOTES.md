@@ -130,7 +130,7 @@ environment variable, with no token in the Git argument list or saved config.
 Use an isolated runner because other processes under its account can inspect
 its environment. The Gitea VM checkout and both GitHub action references are
 pinned to commits. GitHub checkout disables credential persistence.
-[GitHub checkout revision](https://github.com/actions/checkout/commit/3d3c42e5aac5ba805825da76410c181273ba90b1) · [Nix installer action revision](https://github.com/NisOS/nix-installer-action)
+[GitHub checkout revision](https://github.com/actions/checkout/commit/3d3c42e5aac5ba805825da76410c181273ba90b1) · [Nix installer action revision](https://github.com/NisOS/nix-installer-action/commit/525a109640dd0e2661aece85cabc342927c86c4e)
 
 The reported Gitea test run inherited Git environment settings and hit the
 CLI's preflight guard before reaching the intended repository assertions.
