@@ -4,12 +4,10 @@
 [![Releases](https://img.shields.io/badge/Release-GitHub-181717?logo=github)](https://github.com/data-davey/nixos-update/releases)
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/Licence-GPL--3.0--or--later-blue)](COPYING)
 
-**A safer way to update your NixOS system and keep its Git configuration in sync.**
+**nixos-update is a single command to safely update complex NixOS environments managed through flakes and Git.**
 
-`nixos-update` is an open-source command-line tool, written in Rust, for
-people who manage their NixOS configuration using flakes and Git.
-It brings updating flake inputs, building the new system, activating it
-and committing the updated lock file together in one command:
+Written in Rust, this open-source tool updates flake inputs, builds the new
+system, activates it and commits the updated lock file:
 
 ```sh
 nixos-update
