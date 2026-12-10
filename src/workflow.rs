@@ -1,7 +1,11 @@
 use std::{
+    ffi::CString,
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -14,12 +18,14 @@ use crate::{
     nix::{self, BuildError, Candidate},
     transaction::{
         FileIdentity, Journal, JournalError, JournalStart, JournalStore, LockExchange, Phase,
-        RequestedFlags, SystemSnapshot, hash,
+        RequestedFlags, SystemSnapshot, hash, rename_with_flags,
     },
 };
 
 #[derive(Debug, Error)]
 pub enum WorkflowError {
+    #[error("preflight failed: {0}")]
+    Preflight(#[source] io::Error),
     #[error("transaction journal error: {0}")]
     Journal(#[from] JournalError),
     #[error("transaction filesystem operation failed: {0}")]
@@ -60,6 +66,7 @@ impl Default for SystemPaths {
 impl WorkflowError {
     pub fn exit_code(&self) -> i32 {
         match self {
+            Self::Preflight(_) => 3,
             Self::Build(_) => 5,
             Self::Activation(_) => 6,
             Self::Commit(_) => 7,
@@ -101,31 +108,30 @@ pub fn run_update<R: CommandRunner>(
         false,
     )?;
     let live = git_state.root.join("flake.lock");
-    let (live_file, original_lock) = system_paths.lock_inspector.open(&live)?;
-    if live_file.metadata()?.dev()
-        != fs::metadata(
-            transaction_directory
-                .parent()
-                .ok_or_else(|| io::Error::other("missing state parent"))?,
-        )?
-        .dev()
-    {
-        return Err(WorkflowError::Recovery(
-            "private state and checkout must be on the same filesystem".into(),
-        ));
-    }
+    let (live_file, original_lock) = system_paths
+        .lock_inspector
+        .open(&live)
+        .map_err(WorkflowError::Preflight)?;
+    let lock_metadata = live_file.metadata().map_err(WorkflowError::Preflight)?;
     if hash(&original_lock) != baseline.original_lock_hash {
         return Err(WorkflowError::Recovery(
             "live flake.lock changed during preparation".into(),
         ));
     }
-    let original_system = checked_system(system_paths)?;
+    let original_system = checked_system(system_paths).map_err(WorkflowError::Preflight)?;
     if original_system.current_closure != original_system.profile_closure {
-        return Err(WorkflowError::Recovery(
-            "current-system and system-profile disagree before update".into(),
-        ));
+        return Err(WorkflowError::Preflight(io::Error::other(
+            "current-system and system-profile disagree before update",
+        )));
     }
-    activation_command(runner, system_paths)?;
+    activation_command(runner, system_paths).map_err(WorkflowError::Preflight)?;
+    check_install_filesystem(
+        &git_state.root,
+        transaction_directory,
+        &lock_metadata,
+        !cli.no_commit,
+    )
+    .map_err(WorkflowError::Preflight)?;
     let store = JournalStore::new(transaction_directory);
     let candidate_lock = fs::read(&candidate.path)?;
     let journal = store.create(
@@ -141,7 +147,7 @@ pub fn run_update<R: CommandRunner>(
             original_system,
             original_index: Some(baseline.index_hash.clone()),
             repository_id: Some(endpoint_identity(git_state.root.join(".git"))?),
-            original_lock_id: Some(FileIdentity::from(&live_file.metadata()?)),
+            original_lock_id: Some(FileIdentity::from(&lock_metadata)),
             endpoint_id: git_state
                 .upstream_url
                 .as_deref()
@@ -206,6 +212,56 @@ pub fn run_update<R: CommandRunner>(
             .collect::<Vec<_>>()
             .join("\n"),
     )
+}
+
+fn check_install_filesystem(
+    checkout: &Path,
+    transaction_directory: &Path,
+    lock: &Metadata,
+    commit: bool,
+) -> io::Result<()> {
+    let state = transaction_directory
+        .parent()
+        .ok_or_else(|| io::Error::other("missing state parent"))?;
+    if fs::metadata(state)?.dev() != lock.dev() || fs::metadata(checkout)?.dev() != lock.dev() {
+        return Err(io::Error::other(
+            "private state and checkout must be on the same filesystem",
+        ));
+    }
+    check_directory_writable(checkout)?;
+    if commit {
+        check_directory_writable(&checkout.join(".git"))?;
+    }
+
+    // Check exchange support in private state without touching the checkout.
+    // Installation still verifies the actual exchange across both directories.
+    let first = tempfile::NamedTempFile::new_in(state)?;
+    let second = tempfile::NamedTempFile::new_in(state)?;
+    rename_with_flags(first.path(), second.path(), libc::RENAME_EXCHANGE).map_err(|error| {
+        io::Error::other(format!(
+            "private state does not support lock exchange: {error}"
+        ))
+    })
+}
+
+fn check_directory_writable(path: &Path) -> io::Result<()> {
+    let operand = CString::new(path.as_os_str().as_bytes())?;
+    if unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            operand.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    } != 0
+    {
+        return Err(io::Error::other(format!(
+            "cannot write to {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 pub fn resume<R: CommandRunner>(
@@ -686,10 +742,19 @@ impl<R: CommandRunner> Transaction<'_, R> {
                             line.starts_with("!\t") && line.contains("[remote rejected]")
                         })
                 });
-                let guidance = if self.journal.push_process_quiescent {
-                    "inspect the bound upstream; use --resume with the same --flake after resolving the failure"
-                } else {
-                    "verify the sender and any local receive hooks have stopped before manual reconciliation"
+                let guidance = match (
+                    self.journal.push_process_quiescent,
+                    self.journal.push_retryable,
+                ) {
+                    (false, _) => {
+                        "verify the sender and any local receive hooks have stopped before manual reconciliation"
+                    }
+                    (true, true) => {
+                        "inspect the bound upstream; --resume can verify an already-delivered commit or retry after you resolve the rejection if the upstream is still at the original commit"
+                    }
+                    (true, false) => {
+                        "inspect the bound upstream; use --resume only if it already points to the transaction commit, otherwise reconcile the push manually"
+                    }
                 };
                 return Err(self.fail(WorkflowError::Push(format!(
                     "local push outcome {}; commit {commit} retained. {}",
@@ -736,10 +801,15 @@ impl<R: CommandRunner> Transaction<'_, R> {
             .branch
             .as_deref()
             .ok_or_else(|| self.manual("missing local branch"))?;
-        if self.git_text(["config", "--get-all", &format!("branch.{local}.remote")])? != remote
-            || self.git_text(["config", "--get-all", &format!("branch.{local}.merge")])?
-                != format!("refs/heads/{branch}")
-        {
+        let config = |name| {
+            git::upstream_config_value(
+                self.runner,
+                &self.state.root,
+                &format!("branch.{local}.{name}"),
+            )
+            .map_err(|_| self.manual("configured upstream cannot be verified"))
+        };
+        if config("remote")? != remote || config("merge")? != format!("refs/heads/{branch}") {
             return Err(self.manual("configured upstream changed"));
         }
         let actual = git::push_endpoint(self.runner, &self.state.root, remote)
@@ -832,7 +902,7 @@ fn read_system(paths: &SystemPaths) -> SystemSnapshot {
     }
 }
 
-fn checked_system(paths: &SystemPaths) -> Result<SystemSnapshot, WorkflowError> {
+fn checked_system(paths: &SystemPaths) -> io::Result<SystemSnapshot> {
     let snapshot = read_system(paths);
     if snapshot.current_system.is_none()
         || snapshot.system_profile.is_none()
@@ -840,7 +910,7 @@ fn checked_system(paths: &SystemPaths) -> Result<SystemSnapshot, WorkflowError> 
         || snapshot.profile_closure.is_none()
         || snapshot.boot_id.is_none()
     {
-        return Err(WorkflowError::Recovery(format!(
+        return Err(io::Error::other(format!(
             "system identity is incomplete: {snapshot:?}"
         )));
     }
@@ -850,15 +920,15 @@ fn checked_system(paths: &SystemPaths) -> Result<SystemSnapshot, WorkflowError> 
 fn activation_command<R: CommandRunner>(
     runner: &R,
     paths: &SystemPaths,
-) -> Result<CommandSpec, WorkflowError> {
+) -> io::Result<CommandSpec> {
     if paths != &SystemPaths::default() {
         return Ok(CommandSpec::new("sudo").args(["nixos-rebuild", "switch", "--store-path"]));
     }
     let rebuild = fs::canonicalize("/run/current-system/sw/bin/nixos-rebuild")?;
     let sudo = Path::new("/run/wrappers/bin/sudo");
     if !rebuild.starts_with("/nix/store") || !sudo.is_file() || fs::metadata(&rebuild)?.uid() != 0 {
-        return Err(WorkflowError::Recovery(
-            "trusted NixOS rebuild or sudo executable is unavailable".into(),
+        return Err(io::Error::other(
+            "trusted NixOS rebuild or sudo executable is unavailable",
         ));
     }
     let help = runner.run(&CommandSpec::new(rebuild.as_os_str()).args(["switch", "--help"]))?;
@@ -866,8 +936,8 @@ fn activation_command<R: CommandRunner>(
         .iter()
         .any(|output| String::from_utf8_lossy(output).contains("--store-path"));
     if help.code != Some(0) || !has_store_path {
-        return Err(WorkflowError::Recovery(
-            "installed nixos-rebuild lacks verified store-path support".into(),
+        return Err(io::Error::other(
+            "installed nixos-rebuild lacks verified store-path support",
         ));
     }
     Ok(CommandSpec::new(sudo.as_os_str()).args([
@@ -1436,6 +1506,72 @@ mod tests {
     }
 
     #[test]
+    fn missing_system_identity_fails_preflight_before_build_or_journal() {
+        let (
+            repo,
+            state_dir,
+            _system,
+            cli,
+            state,
+            baseline,
+            candidate,
+            fake,
+            paths,
+            _,
+            _,
+            original,
+        ) = setup(false);
+        fs::remove_file(&paths.system_profile).unwrap();
+        let active = state_dir.path().join("active");
+        let error = run_update(
+            &fake, &cli, &state, &baseline, &candidate, "host", &paths, &active,
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 3, "{error}");
+        assert!(error.to_string().contains("system identity is incomplete"));
+        assert!(!active.exists());
+        assert_eq!(fs::read(repo.path().join("flake.lock")).unwrap(), original);
+        assert!(fake.calls.borrow().iter().all(|call| call.program != "sudo"
+            && call.args.first().is_none_or(|argument| argument != "build")));
+    }
+
+    #[test]
+    fn checkout_without_write_permission_fails_preflight() {
+        if unsafe { libc::geteuid() } == 0 {
+            // Root can modify directories without a write mode bit.
+            return;
+        }
+        let (
+            repo,
+            state_dir,
+            _system,
+            cli,
+            state,
+            baseline,
+            candidate,
+            fake,
+            paths,
+            _,
+            _,
+            original,
+        ) = setup(false);
+        let permissions = fs::metadata(repo.path()).unwrap().permissions();
+        fs::set_permissions(repo.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let active = state_dir.path().join("active");
+        let result = run_update(
+            &fake, &cli, &state, &baseline, &candidate, "host", &paths, &active,
+        );
+        fs::set_permissions(repo.path(), permissions).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.exit_code(), 3, "{error}");
+        assert!(error.to_string().contains("cannot write to"));
+        assert!(!active.exists());
+        assert_eq!(fs::read(repo.path().join("flake.lock")).unwrap(), original);
+        assert!(fake.calls.borrow().iter().all(|call| call.program != "sudo"
+            && call.args.first().is_none_or(|argument| argument != "build")));
+    }
+
+    #[test]
     fn build_failure_leaves_original_lock_without_activation() {
         let (
             repo,
@@ -1907,7 +2043,8 @@ mod tests {
             _,
         ) = setup(false);
         let remote_dir = tempfile::tempdir().unwrap();
-        let bare = remote_dir.path().join("origin.git");
+        let bare = remote_dir.path().join("origin.git ");
+        let sibling = remote_dir.path().join("origin.git");
         let git = |cwd: &Path, args: &[&str]| {
             let output = crate::command::test_git_command()
                 .args(args)
@@ -1920,7 +2057,12 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         };
+        git(remote_dir.path(), &["init", "--bare", "-q", "origin.git "]);
         git(remote_dir.path(), &["init", "--bare", "-q", "origin.git"]);
+        git(
+            repo.path(),
+            &["push", "-q", sibling.to_str().unwrap(), "main"],
+        );
         git(
             repo.path(),
             &["remote", "add", "team/origin", bare.to_str().unwrap()],
@@ -1971,6 +2113,17 @@ mod tests {
         assert_eq!(
             remote_lock.stdout,
             fs::read(repo.path().join("flake.lock")).unwrap()
+        );
+        assert_eq!(
+            git::remote_tip(
+                &SystemRunner,
+                repo.path(),
+                sibling.to_str().unwrap(),
+                "main"
+            )
+            .unwrap()
+            .as_deref(),
+            Some(baseline.head.as_str())
         );
         assert!(!JournalStore::new(state_dir.path().join("active")).exists());
     }
@@ -2037,6 +2190,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.exit_code(), 8, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("retry after you resolve the rejection")
+        );
         let store = JournalStore::new(state_dir.path().join("active"));
         let journal = store.load().unwrap();
         assert_eq!(journal.phase, Phase::RecoveryRequired);
@@ -2367,6 +2525,12 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.exit_code(), 8);
+            let guidance = if descendants {
+                "verify the sender and any local receive hooks have stopped"
+            } else {
+                "use --resume only if it already points to the transaction commit"
+            };
+            assert!(error.to_string().contains(guidance), "{error}");
             let store = JournalStore::new(active);
             let journal = store.load().unwrap();
             let delivered = git::remote_tip(
