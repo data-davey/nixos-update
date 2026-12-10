@@ -246,23 +246,27 @@ update.
   overrides other than `GIT_PAGER` are refused.
 - For activation, the checkout and private state directory must be on the
   same local Linux filesystem with atomic rename exchange and directory
-  sync support. The lock must be owned by the updater, have a single hard
-  link, and allow inspection of extended attributes. Locks with extended
-  attributes, ACLs, or special mode bits are refused. The two system links
-  must resolve to the same closure before an update. Trust the flake, its
-  inputs, and any local Git hooks.
-- Automatic push supports one canonical absolute path to a local bare
-  repository, with identical fetch and push addresses and an existing
+  sync support. The updater needs write and search access to the checkout
+  directory and, when committing, its `.git` directory. The lock must be
+  owned by the updater, have a single hard link, and allow inspection of
+  extended attributes. Locks with extended attributes, ACLs, or special
+  mode bits are refused. The two system links must resolve to the same
+  closure before an update. Trust the flake, its inputs, and any local Git
+  hooks.
+- Automatic push supports one canonical absolute UTF-8 path to a local
+  bare repository, with identical fetch and push addresses and an existing
   upstream branch at the starting commit. URL rewrites, mirror mode,
   custom client push hooks, and transport helpers are unsupported.
 
 ### Safeguards and failure handling
 
-The updater snapshots the committed source and builds with the candidate
-lock in that snapshot. Before replacing the live lock, it keeps the built
-closure alive with a Nix GC root and records the original and candidate locks.
-A build failure leaves the live lock in place. Once installation starts,
-the exchange can leave the old lock under `displaced.lock` in the journal.
+The updater checks checkout permissions, system identity, rebuild support,
+and rename exchange in private state before starting the system build or
+creating the journal. It snapshots the committed source and builds with the
+candidate lock in that snapshot. Before replacing the live lock, it keeps the
+built closure alive with a Nix GC root and records the original and candidate
+locks. A build failure leaves the live lock in place. Once installation
+starts, the exchange can leave the old lock under `displaced.lock` in the journal.
 
 Activation verification requires a successful switch exit, the same boot,
 and both `/run/current-system` and `/nix/var/nix/profiles/system` pointing
@@ -296,9 +300,14 @@ and state directory. Completed or aborted records are moved to
 `retired-<transaction-id>` under the same state root.
 
 An interrupted switch or commit can have side effects even when the
-journal lacks a successful result. An interrupted push is recoverable
-only with sufficient recorded evidence, including that the sender and
-local receive processes stopped. If recovery is refused, follow these steps.
+journal lacks a successful result. If the journal records a verified local
+commit and the push was never dispatched, `--resume` can push once it
+revalidates the transaction and upstream. After dispatch, automatic
+recovery requires evidence that the sender and local receive processes
+stopped. Resume can verify delivery if the bound branch already points to
+the transaction commit. If the branch still points to the original commit,
+resume can retry after a recorded receiver rejection. If recovery is
+refused, follow these steps.
 
 1. Stop other writers and confirm that the previous updater and its
    children, including switch processes and Git hooks, have stopped.

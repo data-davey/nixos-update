@@ -139,9 +139,9 @@ pub fn preflight<R: CommandRunner>(
             "inherited Git environment overrides are unsupported".into(),
         ));
     }
-    let git_root = git_text(runner, &root, ["rev-parse", "--show-toplevel"])?;
+    let git_root = git_path(runner, &root, ["rev-parse", "--show-toplevel"])?;
     let canonical_git_root =
-        fs::canonicalize(git_root.trim()).map_err(|e| PreflightError::Git(e.to_string()))?;
+        fs::canonicalize(git_root).map_err(|e| PreflightError::Git(e.to_string()))?;
     if canonical_git_root != root {
         return Err(PreflightError::NotRepositoryRoot(root));
     }
@@ -182,39 +182,11 @@ pub fn preflight<R: CommandRunner>(
     if require_branch && branch.is_none() {
         return Err(PreflightError::DetachedHead);
     }
-    let upstream = optional_git_text(
-        runner,
-        &root,
-        [
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )?;
     let head = git_text(runner, &root, ["rev-parse", "HEAD"])?;
     let (upstream_remote, upstream_branch, upstream_url) = if require_upstream {
         let branch_name = branch.as_deref().ok_or(PreflightError::DetachedHead)?;
-        let remote = optional_git_text(
-            runner,
-            &root,
-            [
-                "config",
-                "--get-all",
-                &format!("branch.{branch_name}.remote"),
-            ],
-        )?
-        .ok_or(PreflightError::MissingUpstream)?;
-        let merge = optional_git_text(
-            runner,
-            &root,
-            [
-                "config",
-                "--get-all",
-                &format!("branch.{branch_name}.merge"),
-            ],
-        )?
-        .ok_or(PreflightError::MissingUpstream)?;
+        let remote = upstream_config_value(runner, &root, &format!("branch.{branch_name}.remote"))?;
+        let merge = upstream_config_value(runner, &root, &format!("branch.{branch_name}.merge"))?;
         let branch_name = merge
             .strip_prefix("refs/heads/")
             .ok_or(PreflightError::MissingUpstream)?;
@@ -236,6 +208,16 @@ pub fn preflight<R: CommandRunner>(
     } else {
         (None, None, None)
     };
+    let upstream = optional_git_text(
+        runner,
+        &root,
+        [
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )?;
     Ok(GitState {
         root,
         head,
@@ -264,9 +246,9 @@ pub fn preflight_resume<R: CommandRunner>(
             "inherited Git environment overrides are unsupported".into(),
         ));
     }
-    let git_root = git_text(runner, &root, ["rev-parse", "--show-toplevel"])?;
+    let git_root = git_path(runner, &root, ["rev-parse", "--show-toplevel"])?;
     let canonical_git_root =
-        fs::canonicalize(git_root.trim()).map_err(|e| PreflightError::Git(e.to_string()))?;
+        fs::canonicalize(git_root).map_err(|e| PreflightError::Git(e.to_string()))?;
     if canonical_git_root != root {
         return Err(PreflightError::NotRepositoryRoot(root));
     }
@@ -372,12 +354,21 @@ fn optional_git_text<R: CommandRunner, const N: usize>(
     cwd: &Path,
     args: [&str; N],
 ) -> Result<Option<String>, PreflightError> {
+    Ok(optional_git_bytes(runner, cwd, args)?
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned()))
+}
+
+fn optional_git_bytes<R: CommandRunner, const N: usize>(
+    runner: &R,
+    cwd: &Path,
+    args: [&str; N],
+) -> Result<Option<Vec<u8>>, PreflightError> {
     let spec = CommandSpec::new("git").args(args).cwd(cwd);
     let out = runner
         .run(&spec)
         .map_err(|e| PreflightError::Git(e.to_string()))?;
     if out.code == Some(0) {
-        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+        Ok(Some(out.stdout))
     } else if out.code == Some(1) || (args[0] == "rev-parse" && out.code == Some(128)) {
         Ok(None)
     } else {
@@ -387,6 +378,19 @@ fn optional_git_text<R: CommandRunner, const N: usize>(
         )))
     }
 }
+
+pub fn upstream_config_value<R: CommandRunner>(
+    runner: &R,
+    root: &Path,
+    key: &str,
+) -> Result<String, PreflightError> {
+    let bytes = optional_git_bytes(runner, root, ["config", "--null", "--get-all", key])?
+        .ok_or(PreflightError::MissingUpstream)?;
+    git_record(&bytes, '\0')
+        .map(str::to_owned)
+        .ok_or_else(|| PreflightError::Git("expected exactly one UTF-8 upstream setting".into()))
+}
+
 pub fn git_text<R: CommandRunner, const N: usize>(
     runner: &R,
     cwd: &Path,
@@ -412,6 +416,26 @@ fn git_bytes<R: CommandRunner, const N: usize>(
         )))
     }
 }
+
+fn git_path<R: CommandRunner, const N: usize>(
+    runner: &R,
+    cwd: &Path,
+    args: [&str; N],
+) -> Result<String, PreflightError> {
+    let bytes = git_bytes(runner, cwd, args)?;
+    // A path can end in whitespace. Git adds one newline per path.
+    git_record(&bytes, '\n')
+        .map(str::to_owned)
+        .ok_or_else(|| PreflightError::Git("expected exactly one UTF-8 Git path".into()))
+}
+
+fn git_record(bytes: &[u8], terminator: char) -> Option<&str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.strip_suffix(terminator))
+        .filter(|value| !value.is_empty() && !value.contains(['\n', '\r', '\0']))
+}
+
 pub fn push_endpoint<R: CommandRunner>(
     runner: &R,
     root: &Path,
@@ -422,13 +446,13 @@ pub fn push_endpoint<R: CommandRunner>(
         "push requires one canonical local bare repository with identical fetch and push URLs, without rewrites, mirror mode, or custom push hooks or helpers".into(),
     )
     };
-    let fetch = git_text(runner, root, ["remote", "get-url", "--all", remote])?;
-    let push = git_text(
+    let fetch = git_path(runner, root, ["remote", "get-url", "--all", remote])?;
+    let push = git_path(
         runner,
         root,
         ["remote", "get-url", "--push", "--all", remote],
     )?;
-    if fetch != push || fetch.contains(['\n', '\r']) {
+    if fetch != push {
         return Err(unsupported());
     }
     if optional_git_text(runner, root, ["config", "--get-regexp", r"^url\."])?.is_some()
@@ -461,7 +485,7 @@ pub fn push_endpoint<R: CommandRunner>(
     }
     let path = Path::new(&fetch);
     if !path.is_absolute()
-        || fs::canonicalize(path).ok().as_deref() != Some(path)
+        || !fs::canonicalize(path).is_ok_and(|canonical| canonical.as_os_str() == path.as_os_str())
         || git_text(runner, path, ["rev-parse", "--is-bare-repository"])? != "true"
     {
         return Err(unsupported());
@@ -640,7 +664,7 @@ mod tests {
         fs::write(dir.path().join("flake.nix"), "{}").unwrap();
         fs::write(dir.path().join("flake.lock"), "{}").unwrap();
         // The first response emulates a repository root; status reports an untracked file.
-        let root = dir.path().to_str().unwrap().to_owned();
+        let root = format!("{}\n", dir.path().display());
         let fake = FakeQueue(RefCell::new(VecDeque::from([
             root,
             "flake.nix".into(),

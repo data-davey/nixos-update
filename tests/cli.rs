@@ -161,12 +161,12 @@ exec git "$@"
 }
 
 #[test]
-fn check_no_changes_preserves_live_git_and_rejects_unknown_selector() {
-    if rerun_unprivileged("check_no_changes_preserves_live_git_and_rejects_unknown_selector") {
+fn read_only_modes_preserve_live_git_and_reject_unknown_selector() {
+    if rerun_unprivileged("read_only_modes_preserve_live_git_and_reject_unknown_selector") {
         return;
     }
     let fixture = tempfile::tempdir().unwrap();
-    let repo = fixture.path().join("checkout with spaces");
+    let repo = fixture.path().join("checkout with spaces ");
     let state = fixture.path().join("state");
     for directory in [&repo, &state] {
         fs::create_dir(directory).unwrap();
@@ -224,6 +224,33 @@ fn check_no_changes_preserves_live_git_and_rejects_unknown_selector() {
     let bad = cli(&["--check", "--input", "misspelled"]).output().unwrap();
     assert_eq!(bad.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("unsupported input selector"));
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+test "$1 $2" = 'flake update' || exit 91
+cat > "$6" <<'CANDIDATE'
+{"version":7,"root":"root","nodes":{"root":{"inputs":{"fixture":"fixture"}},"fixture":{"locked":{"rev":"123456789abc"}}}}
+CANDIDATE
+"#,
+    )
+    .unwrap();
+    let dry_run = cli(&["--dry-run", "--host", "fixture-host"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let plan = String::from_utf8_lossy(&dry_run.stdout);
+    assert!(plan.contains("fixture: (absent) -> 12345678"), "{plan}");
+    assert!(
+        plan.contains(&format!(
+            "Plan: build and activate {}#fixture-host",
+            repo.canonicalize().unwrap().display()
+        )),
+        "{plan}"
+    );
     assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), initial_index);
     assert_eq!(commands.git(&repo, &["show-ref"]), initial_refs);
@@ -281,6 +308,100 @@ exit 99
     assert!(signal_sent && ready.exists() && cancelled.exists());
     assert_eq!(status.code(), Some(4));
     assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
+}
+
+#[test]
+fn push_preflight_uses_the_exact_configured_path() {
+    if rerun_unprivileged("push_preflight_uses_the_exact_configured_path") {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let repo = root.join("checkout");
+    fs::create_dir(&repo).unwrap();
+    let commands = FixtureCommands::new(&root);
+    commands.initialize_checkout(&repo);
+
+    let configured = root.join("remote.git ");
+    let sibling = root.join("remote.git");
+    let configured = configured.to_str().unwrap();
+    let sibling = sibling.to_str().unwrap();
+    commands.git(&root, &["init", "-q", "--bare", configured]);
+    commands.git(&root, &["init", "-q", "--bare", sibling]);
+    commands.git(&repo, &["push", "-q", sibling, "HEAD:refs/heads/main"]);
+    commands.git(&repo, &["remote", "add", "origin", configured]);
+    commands.git(&repo, &["config", "branch.main.remote", "origin"]);
+    commands.git(&repo, &["config", "branch.main.merge", "refs/heads/main"]);
+
+    let script = commands.bin.join("nix");
+    fs::write(
+        &script,
+        "#!/bin/sh\ntest \"$1 $2\" = 'flake update' || exit 91\ncp flake.lock \"$6\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = root.join("state");
+    let update = || {
+        commands
+            .updater()
+            .env("XDG_STATE_HOME", &state)
+            .arg("--flake")
+            .arg(&repo)
+            .arg("--push")
+            .output()
+            .unwrap()
+    };
+    let tip = |endpoint| commands.git(&repo, &["ls-remote", "--refs", endpoint, "refs/heads/main"]);
+    let sibling_tip = tip(sibling);
+    assert!(!sibling_tip.is_empty());
+    let denied = update();
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert_eq!(denied.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("local HEAD does not match upstream"),
+        "{stderr}"
+    );
+    assert!(tip(configured).is_empty());
+
+    commands.git(&repo, &["push", "-q", configured, "HEAD:refs/heads/main"]);
+    let checked = update();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("Inputs: no changes"));
+
+    for (key, value) in [
+        ("branch.main.remote", "origin"),
+        ("branch.main.merge", "refs/heads/main"),
+    ] {
+        commands.git(&repo, &["config", "--add", key, ""]);
+        let rejected = update();
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert_eq!(rejected.status.code(), Some(3), "{stderr}");
+        assert!(
+            stderr.contains("expected exactly one UTF-8 upstream setting"),
+            "{stderr}"
+        );
+        commands.git(&repo, &["config", "--unset-all", key]);
+        commands.git(&repo, &["config", key, value]);
+    }
+    commands.git(&repo, &["config", "remote.origin.pushurl", configured]);
+    for key in ["remote.origin.url", "remote.origin.pushurl"] {
+        commands.git(&repo, &["config", "--add", key, configured]);
+        let rejected = update();
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert_eq!(rejected.status.code(), Some(3), "{stderr}");
+        assert!(
+            stderr.contains("expected exactly one UTF-8 Git path"),
+            "{stderr}"
+        );
+        commands.git(&repo, &["config", "--unset-all", key]);
+        commands.git(&repo, &["config", key, configured]);
+    }
+    assert_eq!(tip(sibling), sibling_tip);
+    assert!(!state.join("nixos-update/active").exists());
 }
 
 #[test]
