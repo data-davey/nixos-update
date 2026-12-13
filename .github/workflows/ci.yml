@@ -35,7 +35,10 @@ jobs:
       - name: Clippy
         run: nix develop --command cargo clippy --all-targets --locked -- -D warnings
       - name: Evaluate flake outputs
-        run: nix flake check --no-build --all-systems
+        run: |
+          # Instantiate the VM test derivations before read-only validation.
+          nix eval --raw .#packages.x86_64-linux.nixos-vm-test.drvPath
+          nix flake check --no-build --all-systems
       - name: Check real Nix source and GC behavior
         run: nix develop --command with-clean-git-env cargo test --locked nix::tests -- --ignored
       - name: Build package

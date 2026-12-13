@@ -381,11 +381,12 @@ changes. To run it on either CI service, manually dispatch the workflow
 with `run_vm_test` enabled. On x86_64 Linux, use the following command.
 
 ```sh
-nix build --no-link .#nixos-vm-test
+nix build .#nixos-vm-test --no-link -L
 ```
 
-See [IMPLEMENTATION_NOTES.md](IMPLEMENTATION_NOTES.md) for recorded
-verification and outstanding release checks.
+See [VM integration testing](tests/vm/README.md) for prerequisites,
+fixture architecture, offline dependency provisioning, recovery assertions
+and coverage limits.
 
 ## Contributing
 
