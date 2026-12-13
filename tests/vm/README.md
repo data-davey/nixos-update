@@ -1,0 +1,98 @@
+# VM integration testing
+
+The opt-in integration test exercises real NixOS builds, live activation,
+local Git pushes and recovery from interrupted transactions in a disposable
+QEMU guest. It does not switch the host system.
+
+## Running the test
+
+From the project checkout on x86_64 Linux with Nix and flakes enabled:
+
+```sh
+nix build .#nixos-vm-test --no-link -L
+```
+
+The guest is configured with 4096 MiB of RAM. Allow additional host memory
+and Nix store space for the target build dependencies. The host may need
+network access to obtain dependencies; the guest test is designed to run
+without external network access. Nix may reuse a previously successful
+test result. Use `--rebuild` when a fresh execution is required.
+
+The GitHub and Gitea CI workflows expose this test through the opt-in
+`run_vm_test` workflow dispatch input. The Gitea VM job requires a runner
+labelled `nix`, `x86_64` and `qemu`.
+
+## Architecture
+
+| File | Responsibility |
+| --- | --- |
+| [nix/vm-test.nix](../../nix/vm-test.nix) | Defines the VM, prepares fixture templates and provisions target build dependencies. |
+| [test.py](test.py) | Orchestrates the six subtests and checks their results. |
+| [setup.sh](setup.sh) | Initialises the system profile, local repositories and fault-injection wrapper. |
+| [fixtures/common-configuration.nix](fixtures/common-configuration.nix) | Shared user, hostname, tools and system settings. |
+| [fixtures/target-configuration.nix](fixtures/target-configuration.nix) | Target VM configuration and generation marker. |
+| [fixtures/target-flake.nix](fixtures/target-flake.nix) | Connects the pinned Nixpkgs, CLI and simulated upstream inputs to the target configuration. |
+| [fixtures/input-flake.nix](fixtures/input-flake.nix) | Exposes the upstream generation marker. |
+| [fixtures/interrupt-git.sh](fixtures/interrupt-git.sh) | Injects process termination at selected journal phases. |
+
+## Design constraints
+
+- **Offline guest builds:** the host evaluates the target configuration
+  with a placeholder marker and uses `pkgs.closureInfo` on its system
+  derivation path. The resulting closure is included through
+  `system.extraDependencies`. This provisions dependencies for the target
+  rather than relying on the initial VM's dependencies alone. The actual
+  candidate generations are built by the updater in the guest.
+- **Pure evaluation:** the target flake declares the CLI as a locked
+  non-flake path input and wraps its executable in a derivation. This
+  avoids embedding an undeclared store path as a system package.
+- **Local Git:** a loopback Git daemon serves the simulated upstream
+  input; a separate local bare repository receives the target's commits.
+  Fixture files are tracked before generating the target lock.
+- **System identity:** setup creates the initial system profile using
+  `nix-env --profile ... --set` and checks that it agrees with
+  `/run/current-system`. This preserves the updater's normal safety checks.
+- **Live switching:** the target imports NixOS test instrumentation and
+  QEMU modules, enables a writable store and prevents the backdoor service
+  from restarting on configuration changes. These settings preserve the
+  test driver's communication and VM infrastructure across activation.
+- **No bootloader installation:** GRUB is disabled in the target because
+  the test exercises live activation, not installing a bootloader or
+  booting a new generation.
+
+These are disposable test settings, not recommendations for production
+NixOS installations.
+
+## Test scenarios
+
+| Subtest | Assertions |
+| --- | --- |
+| Prepare test environment | Initialise the profile and repositories, publish the first upstream change and install the wrapper. |
+| Build only preserves the live system | The command succeeds without changing the live lock hash or current-system link. |
+| Recover from interruption after build | Resume the built transaction, verify activation and push, and check the first updated marker. |
+| Publish a second upstream update | Commit and publish a distinct marker for the next transaction. |
+| Recover from interruption after activation | Resume without reporting another build or activation; verify the active closure remains unchanged and the second marker is present. |
+| No pending updates | A repeat invocation reports `Inputs: no changes`. |
+
+The Git wrapper checks the active transaction journal for the requested
+`built` or `activated` phase and sends SIGKILL to its parent updater
+process. The test expects exit status 137 and checks that the remote branch
+has not advanced before resuming. Both recovery scenarios verify commit
+ancestry, matching current-system and system-profile closures, removal of
+the active journal and byte-for-byte agreement between the pushed and live
+lock files. The test also checks that resume does not report another build.
+
+## Maintenance and limits
+
+Keep the shared configuration and host-side dependency evaluation aligned
+with the target flake when changing the fixtures. Missing dependencies can
+otherwise cause guest builds to attempt external downloads. Keep the
+test instrumentation in every activated target so the driver remains
+connected. Do not bypass the updater's system identity checks to make
+the fixture pass.
+
+This test covers the specified recovery boundaries on x86_64 with local
+bare repositories. It does not establish general crash recovery, service
+health, reboot success, remote SSH/HTTPS push support or AArch64 VM
+coverage. It complements rather than replaces the Rust tests and real
+Nix source and garbage-collection tests.
