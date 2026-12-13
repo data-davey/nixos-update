@@ -15,6 +15,22 @@ const LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{}}}"#;
 const FIXTURE_UID: u32 = 65534;
 const FIXTURE_GID: u32 = 65534;
 
+// A concurrent fork can briefly inherit a writable fixture descriptor before
+// exec closes it. Retry only ETXTBSY, which means execution has not started.
+fn retry_executable_busy<T>(mut launch: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match launch() {
+            Err(error)
+                if error.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn updater() -> Command {
     let binary = std::env::var_os("NIXOS_UPDATE_CLI_FIXTURE_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_nixos-update").into());
@@ -135,12 +151,9 @@ exec git "$@"
     }
 
     fn git(&self, repo: &Path, args: &[&str]) -> Vec<u8> {
-        let output = self
-            .configure(Command::new("git"))
-            .current_dir(repo)
-            .args(args)
-            .output()
-            .unwrap();
+        let mut command = self.configure(Command::new("git"));
+        command.current_dir(repo).args(args);
+        let output = retry_executable_busy(|| command.output()).unwrap();
         assert!(
             output.status.success(),
             "{}",
