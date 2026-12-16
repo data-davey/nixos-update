@@ -23,6 +23,25 @@ resume from supported recovery points.
 > systems ahead of the first release. Review the
 > [supported environments and limitations](#safety) before use.
 
+## Why nixos-update?
+
+NixOS already provides [automatic system upgrades](https://wiki.nixos.org/wiki/Automatic_system_upgrades)
+through `system.autoUpgrade`. This is suitable for systems that require
+scheduled, unattended upgrades.
+
+`nixos-update` addresses a different requirement: managing updates to NixOS
+environments where flakes and Git are the source of truth.
+
+Rather than simply automating `nixos-rebuild`, `nixos-update` coordinates
+flake input updates, candidate builds, verified activation and local Git
+commits into a single, controlled workflow. It builds before changing the
+live lock file and records progress to support recovery from interruptions.
+
+The distinction is that `system.autoUpgrade` focuses on updating the system,
+while `nixos-update` focuses on managing the update process across the system
+and its configuration repository. It complements native NixOS functionality
+rather than replacing it, and is not an unattended update service.
+
 ## The problem
 
 NixOS makes system configuration declarative. A flake lock file pins the
