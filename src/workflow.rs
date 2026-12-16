@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use crate::{
     cli::Cli,
-    command::{CommandRunner, CommandSpec, UncertainCommand, describe_outcome},
+    command::{CommandRunner, CommandSpec, describe_outcome},
     git::{self, GitState, RevalidationError, SafetySnapshot},
     nix::{self, BuildError, Candidate},
     transaction::{
@@ -141,18 +141,10 @@ pub fn run_update<R: CommandRunner>(
             host: host.to_owned(),
             branch: git_state.branch.clone(),
             upstream: git_state.upstream.clone(),
-            upstream_remote: git_state.upstream_remote.clone(),
-            upstream_branch: git_state.upstream_branch.clone(),
-            upstream_url: git_state.upstream_url.clone(),
             original_system,
             original_index: Some(baseline.index_hash.clone()),
-            repository_id: Some(endpoint_identity(git_state.root.join(".git"))?),
+            repository_id: Some(directory_identity(git_state.root.join(".git"))?),
             original_lock_id: Some(FileIdentity::from(&lock_metadata)),
-            endpoint_id: git_state
-                .upstream_url
-                .as_deref()
-                .map(endpoint_identity)
-                .transpose()?,
             flags: RequestedFlags {
                 inputs: cli.inputs.clone(),
                 build_only: false,
@@ -288,7 +280,7 @@ pub fn resume<R: CommandRunner>(
         Phase::ActivationStarted => return Err(tx.manual("switch outcome is unverified; inspect NixOS generations and services before choosing a manual recovery")),
         Phase::CommitStarted => return Err(tx.manual("commit or hook outcome is unverified; inspect immutable commits, the index and live edits")),
         Phase::RestoreStarted => return Err(tx.manual("lock restoration was interrupted; preserve and compare the live lock and both retained names")),
-        Phase::PushStarted if !tx.journal.push_process_quiescent => return Err(tx.manual("push process quiescence was not recorded; verify the sender and any local receive hooks have stopped before manual reconciliation")),
+        Phase::PushStarted => return Err(tx.manual(tx.journal.failure_summary.as_deref().unwrap_or("push outcome uncertain; inspect the remote branch and reconcile manually"))),
         Phase::BuildStarted => return Err(tx.manual("interrupted build child ownership is unknown; verify quiescence and archive manually")),
         Phase::RecoveryRequired => return Err(tx.manual("no interrupted phase is recorded")),
         _ => {}
@@ -315,7 +307,7 @@ pub fn resume<R: CommandRunner>(
         Phase::Activated => {
             tx.finish_activated("Recovered an interrupted nixos-update transaction.")
         }
-        Phase::Committed | Phase::PushStarted | Phase::Pushed => tx.finish_committed(),
+        Phase::Committed | Phase::Pushed => tx.finish_committed(),
         Phase::Completed | Phase::Aborted => {
             tx.store.remove_completed(&tx.journal)?;
             Ok("Retired the terminal transaction.".into())
@@ -346,7 +338,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
 
     fn check_repository_identity(&self) -> Result<(), WorkflowError> {
         if let Some(expected) = &self.journal.repository_id {
-            if endpoint_identity(self.state.root.join(".git"))? != *expected {
+            if directory_identity(self.state.root.join(".git"))? != *expected {
                 return Err(self.manual("repository directory identity changed"));
             }
         }
@@ -468,14 +460,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_original(false)?;
         self.check_system(false)?;
         if !self.journal.flags.no_push {
-            let (endpoint, branch) = self.endpoint()?;
-            if git::remote_tip(self.runner, &self.state.root, &endpoint, &branch)
-                .map_err(|_| self.manual("could not read the bound upstream"))?
-                .as_deref()
-                != Some(&self.journal.original_head)
-            {
-                return Err(self.manual("upstream advanced before lock installation"));
-            }
+            self.checked_upstream()?;
         }
         let live = self.state.root.join("flake.lock");
         let staged = self.store.directory().join("displaced.lock");
@@ -680,146 +665,70 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 "Activated and committed locally as {commit}; not pushed."
             ));
         }
-        let (endpoint, branch) = self.endpoint()?;
-        let tip = git::remote_tip(self.runner, &self.state.root, &endpoint, &branch)
-            .map_err(|_| self.manual("upstream could not be verified"))?;
-        if tip.as_deref() != Some(&commit) {
-            if tip.as_deref() != Some(&self.journal.original_head)
-                || self.journal.phase == Phase::Pushed
-                || (self.journal.phase == Phase::PushStarted && !self.journal.push_retryable)
-            {
-                return Err(
-                    self.manual("upstream moved, disappeared, or prior push work is unverified")
-                );
-            }
-            self.check_commit(&commit)?;
-            if self.endpoint()? != (endpoint.clone(), branch.clone()) {
-                return Err(self.manual("push destination changed at dispatch"));
-            }
-            let push_source = nix::materialize(self.runner, &self.state.root, &commit)?;
+        if self.journal.phase == Phase::Committed {
+            let git::Upstream { remote, branch, .. } = self.checked_upstream()?;
             let push = CommandSpec::new("git")
                 .args([
                     "push",
                     "--porcelain",
+                    "--no-force",
                     "--no-follow-tags",
                     "--recurse-submodules=no",
                     "--",
-                    &endpoint,
+                    &remote,
                 ])
                 .args([format!("{commit}:refs/heads/{branch}")])
-                .cwd(push_source.path().join("source"))
-                .isolated_git();
-            self.check_commit(&commit)?;
-            if self.endpoint()? != (endpoint.clone(), branch.clone()) {
-                return Err(self.manual("push destination changed during preparation"));
-            }
-            if git::remote_tip(self.runner, &self.state.root, &endpoint, &branch)
-                .map_err(|_| {
-                    self.manual("could not recheck the upstream immediately before dispatch")
-                })?
-                .as_deref()
-                != Some(&self.journal.original_head)
-            {
-                return Err(self.manual("upstream changed at push dispatch"));
-            }
-            // An interrupted updater cannot prove the local receive process
-            // stopped. Persist the blocker before handing control to Git.
-            self.journal.push_process_quiescent = false;
-            self.journal.push_retryable = false;
-            if self.journal.phase == Phase::Committed {
-                self.transition(Phase::PushStarted)?;
-            } else {
-                self.store.save(&self.journal)?;
-            }
+                .cwd(&self.state.root);
+            self.transition(Phase::PushStarted)?;
             let result = self.runner.run_interactive(&push);
-            self.journal.push_process_quiescent =
-                !result.as_ref().is_err_and(UncertainCommand::from_error);
             if !result.as_ref().is_ok_and(|out| out.code == Some(0)) {
-                // A protocol-level rejection from the local receiver establishes an observed outcome.
-                self.journal.push_retryable = result.as_ref().is_ok_and(|out| {
+                let outcome = if result.as_ref().is_ok_and(|out| {
                     out.code == Some(1)
                         && String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                            line.starts_with("!\t") && line.contains("[remote rejected]")
+                            line.strip_prefix("!\t")
+                                .and_then(|status| status.split_once('\t'))
+                                .is_some_and(|(_, summary)| {
+                                    summary.starts_with("[rejected]")
+                                        || summary.starts_with("[remote rejected]")
+                                })
                         })
-                });
-                let guidance = match (
-                    self.journal.push_process_quiescent,
-                    self.journal.push_retryable,
-                ) {
-                    (false, _) => {
-                        "verify the sender and any local receive hooks have stopped before manual reconciliation"
-                    }
-                    (true, true) => {
-                        "inspect the bound upstream; --resume can verify an already-delivered commit or retry after you resolve the rejection if the upstream is still at the original commit"
-                    }
-                    (true, false) => {
-                        "inspect the bound upstream; use --resume only if it already points to the transaction commit, otherwise reconcile the push manually"
-                    }
+                }) {
+                    "Git rejected the push"
+                } else {
+                    "push outcome uncertain"
                 };
                 return Err(self.fail(WorkflowError::Push(format!(
-                    "local push outcome {}; commit {commit} retained. {}",
-                    describe_outcome(&result),
-                    self.manual(guidance)
+                    "{outcome} ({}). Activation and local commit {commit} retained. Inspect {remote} refs/heads/{branch} and reconcile manually.",
+                    describe_outcome(&result)
                 ))));
             }
-            self.store.save(&self.journal)?;
-        }
-        self.check_commit(&commit)?;
-        let (endpoint, branch) = self.endpoint()?;
-        if git::remote_tip(self.runner, &self.state.root, &endpoint, &branch)
-            .map_err(|_| self.manual("push could not be verified"))?
-            .as_deref()
-            != Some(&commit)
-        {
-            return Err(self.manual("remote branch does not point to the transaction commit"));
-        }
-        if self.journal.phase == Phase::Committed {
-            self.journal.push_process_quiescent = true;
-            self.transition(Phase::PushStarted)?;
-        }
-        if self.journal.phase == Phase::PushStarted {
             self.transition(Phase::Pushed)?;
+            self.check_commit(&commit)?;
         }
         self.complete(format!(
-            "Activated, committed {commit}, and verified push to {endpoint:?} refs/heads/{branch}."
+            "Activated, committed {commit}, and pushed to the configured upstream."
         ))
     }
 
-    fn endpoint(&self) -> Result<(String, String), WorkflowError> {
-        let remote = self
+    fn checked_upstream(&self) -> Result<git::Upstream, WorkflowError> {
+        let upstream = self
             .journal
-            .upstream_remote
-            .as_deref()
-            .ok_or_else(|| self.manual("missing recorded remote"))?;
-        let branch = self
-            .journal
-            .upstream_branch
-            .as_deref()
-            .ok_or_else(|| self.manual("missing recorded branch"))?;
+            .upstream
+            .as_ref()
+            .ok_or_else(|| self.manual("missing recorded upstream"))?;
         let local = self
             .journal
             .branch
             .as_deref()
             .ok_or_else(|| self.manual("missing local branch"))?;
-        let config = |name| {
-            git::upstream_config_value(
-                self.runner,
-                &self.state.root,
-                &format!("branch.{local}.{name}"),
-            )
-            .map_err(|_| self.manual("configured upstream cannot be verified"))
-        };
-        if config("remote")? != remote || config("merge")? != format!("refs/heads/{branch}") {
-            return Err(self.manual("configured upstream changed"));
-        }
-        let actual = git::push_endpoint(self.runner, &self.state.root, remote)
-            .map_err(|_| self.manual("effective push endpoint is unsupported or changed"))?;
-        if Some(actual.as_str()) != self.journal.upstream_url.as_deref()
-            || Some(endpoint_identity(&actual)?) != self.journal.endpoint_id
-        {
-            return Err(self.manual("effective push endpoint changed"));
-        }
-        Ok((actual, branch.to_owned()))
+        git::checked_upstream(
+            self.runner,
+            &self.state.root,
+            local,
+            &self.journal.original_head,
+            Some(upstream),
+        )
+        .map_err(|error| self.manual(&format!("upstream check failed: {error}")))
     }
 
     fn complete(&mut self, message: String) -> Result<String, WorkflowError> {
@@ -981,10 +890,12 @@ fn validate_closure<R: CommandRunner>(
     Ok(())
 }
 
-fn endpoint_identity(endpoint: impl AsRef<Path>) -> io::Result<FileIdentity> {
+fn directory_identity(endpoint: impl AsRef<Path>) -> io::Result<FileIdentity> {
     let metadata = fs::symlink_metadata(endpoint)?;
     if !metadata.is_dir() {
-        return Err(io::Error::other("bound endpoint is no longer a directory"));
+        return Err(io::Error::other(
+            "bound repository is no longer a directory",
+        ));
     }
     Ok(FileIdentity::from(&metadata))
 }
@@ -1164,7 +1075,7 @@ fn same_permissions(left: &Metadata, right: &Metadata) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        command::{CommandOutput, SystemRunner},
+        command::{CommandOutput, SystemRunner, UncertainCommand},
         git::preflight,
     };
     use clap::Parser;
@@ -1262,7 +1173,12 @@ mod tests {
                             "simulated live receive hook after delivery",
                         ))
                     } else {
-                        Err(io::Error::other("lost push response after delivery"))
+                        Ok(CommandOutput {
+                            code: Some(128),
+                            signal: None,
+                            stdout: vec![],
+                            stderr: b"fatal: connection reset by peer".to_vec(),
+                        })
                     }
                 }
                 "git" => SystemRunner.run_interactive(spec),
@@ -1630,14 +1546,10 @@ mod tests {
                     host: "host".into(),
                     branch: state.branch.clone(),
                     upstream: state.upstream.clone(),
-                    upstream_remote: state.upstream_remote.clone(),
-                    upstream_branch: state.upstream_branch.clone(),
-                    upstream_url: state.upstream_url.clone(),
                     original_system: checked_system(&paths).unwrap(),
                     original_index: None,
                     repository_id: None,
                     original_lock_id: None,
-                    endpoint_id: None,
                     flags: RequestedFlags {
                         inputs: Vec::new(),
                         build_only: false,
@@ -1691,14 +1603,10 @@ mod tests {
                     host: "host".into(),
                     branch: state.branch.clone(),
                     upstream: state.upstream.clone(),
-                    upstream_remote: state.upstream_remote.clone(),
-                    upstream_branch: state.upstream_branch.clone(),
-                    upstream_url: state.upstream_url.clone(),
                     original_system: checked_system(&paths).unwrap(),
                     original_index: None,
                     repository_id: None,
                     original_lock_id: None,
-                    endpoint_id: None,
                     flags: RequestedFlags {
                         inputs: Vec::new(),
                         build_only: false,
@@ -1742,14 +1650,10 @@ mod tests {
                     host: "host".into(),
                     branch: state.branch.clone(),
                     upstream: state.upstream.clone(),
-                    upstream_remote: state.upstream_remote.clone(),
-                    upstream_branch: state.upstream_branch.clone(),
-                    upstream_url: state.upstream_url.clone(),
                     original_system: checked_system(&paths).unwrap(),
                     original_index: None,
                     repository_id: None,
                     original_lock_id: None,
-                    endpoint_id: None,
                     flags: RequestedFlags {
                         inputs: Vec::new(),
                         build_only: false,
@@ -2043,7 +1947,7 @@ mod tests {
             _,
         ) = setup(false);
         let remote_dir = tempfile::tempdir().unwrap();
-        let bare = remote_dir.path().join("origin.git ");
+        let receiver = remote_dir.path().join("origin.git ");
         let sibling = remote_dir.path().join("origin.git");
         let git = |cwd: &Path, args: &[&str]| {
             let output = crate::command::test_git_command()
@@ -2057,7 +1961,10 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         };
-        git(remote_dir.path(), &["init", "--bare", "-q", "origin.git "]);
+        git(
+            remote_dir.path(),
+            &["init", "-b", "work", "-q", "origin.git "],
+        );
         git(remote_dir.path(), &["init", "--bare", "-q", "origin.git"]);
         git(
             repo.path(),
@@ -2065,9 +1972,39 @@ mod tests {
         );
         git(
             repo.path(),
-            &["remote", "add", "team/origin", bare.to_str().unwrap()],
+            &["remote", "add", "team/origin", sibling.to_str().unwrap()],
         );
-        git(repo.path(), &["push", "-u", "team/origin", "main"]);
+        let push_url = "https://push.example.invalid/config";
+        git(
+            repo.path(),
+            &[
+                "config",
+                &format!("url.{}.insteadOf", receiver.display()),
+                push_url,
+            ],
+        );
+        git(
+            repo.path(),
+            &["remote", "set-url", "--push", "team/origin", push_url],
+        );
+        git(repo.path(), &["push", "-u", "team/origin", "main:deployed"]);
+        git(repo.path(), &["tag", "main"]);
+        git(
+            repo.path(),
+            &["config", "branch.heads/main.remote", "wrong-remote"],
+        );
+        // An explicit immutable refspec must win over configured force and tag settings.
+        git(
+            repo.path(),
+            &[
+                "config",
+                "remote.team/origin.push",
+                "+refs/heads/*:refs/heads/*",
+            ],
+        );
+        git(repo.path(), &["config", "push.followTags", "true"]);
+        git(repo.path(), &["tag", "-am", "local tag", "local-only"]);
+
         let state = preflight(&SystemRunner, repo.path(), true, true).unwrap();
         let baseline = git::safety_snapshot(&SystemRunner, &state.root).unwrap();
         let cli = Cli::try_parse_from([
@@ -2090,7 +2027,7 @@ mod tests {
             &state_dir.path().join("active"),
         )
         .unwrap();
-        assert!(result.contains("verified push"));
+        assert!(result.contains("pushed to"));
         let committed_paths = crate::command::test_git_command()
             .args(["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])
             .current_dir(repo.path())
@@ -2102,14 +2039,23 @@ mod tests {
         );
         let remote_lock = crate::command::test_git_command()
             .args([
-                "--git-dir",
-                bare.to_str().unwrap(),
+                "-C",
+                receiver.to_str().unwrap(),
                 "show",
-                "main:flake.lock",
+                "deployed:flake.lock",
             ])
             .output()
             .unwrap();
         assert!(remote_lock.status.success());
+        assert_eq!(
+            git::git_text(
+                &SystemRunner,
+                &receiver,
+                ["for-each-ref", "--format=%(refname)"]
+            )
+            .unwrap(),
+            "refs/heads/deployed"
+        );
         assert_eq!(
             remote_lock.stdout,
             fs::read(repo.path().join("flake.lock")).unwrap()
@@ -2129,7 +2075,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_retries_pending_push_without_rebuilding_or_recommitting() {
+    fn rejected_push_preserves_activation_and_commit_without_replay() {
         let (
             repo,
             state_dir,
@@ -2190,21 +2136,25 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.exit_code(), 8, "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains("retry after you resolve the rejection")
-        );
+        assert!(error.to_string().contains("Git rejected the push"));
         let store = JournalStore::new(state_dir.path().join("active"));
         let journal = store.load().unwrap();
         assert_eq!(journal.phase, Phase::RecoveryRequired);
         assert_eq!(journal.recovery_from, Some(Phase::PushStarted));
         let commit = journal.commit.clone().unwrap();
-        assert!(journal.push_retryable);
+        assert_eq!(
+            journal.activated_system.as_ref(),
+            Some(&checked_system(&paths).unwrap())
+        );
         fs::remove_file(receive_hook).unwrap();
-        let resumed_state = preflight(&SystemRunner, repo.path(), true, false).unwrap();
-        let result = resume(&fake, &store, &resumed_state, &paths).unwrap();
-        assert!(result.contains("verified push"));
+        let resumed_state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+        assert!(resume(&fake, &store, &resumed_state, &paths).is_err());
+        assert_eq!(
+            git::remote_tip(&SystemRunner, repo.path(), bare.to_str().unwrap(), "main")
+                .unwrap()
+                .as_deref(),
+            Some(state.head.as_str())
+        );
         let current_head =
             git::git_text(&SystemRunner, repo.path(), ["rev-parse", "HEAD"]).unwrap();
         assert_eq!(current_head, commit);
@@ -2224,7 +2174,7 @@ mod tests {
             .count();
         assert_eq!(nix_builds, 1);
         assert_eq!(commits, 1);
-        assert!(!store.exists());
+        assert!(store.exists());
     }
     #[test]
     fn changed_generation_before_switch_leaves_host_and_git_untouched() {
@@ -2262,14 +2212,10 @@ mod tests {
                     host: "host".into(),
                     branch: state.branch.clone(),
                     upstream: None,
-                    upstream_remote: None,
-                    upstream_branch: None,
-                    upstream_url: None,
                     original_system: old_system,
                     original_index: Some(baseline.index_hash),
                     repository_id: None,
                     original_lock_id: None,
-                    endpoint_id: None,
                     flags: RequestedFlags {
                         inputs: vec![],
                         build_only: false,
@@ -2412,14 +2358,10 @@ mod tests {
                     host: "host".into(),
                     branch: state.branch.clone(),
                     upstream: None,
-                    upstream_remote: None,
-                    upstream_branch: None,
-                    upstream_url: None,
                     original_system: checked_system(&paths).unwrap(),
                     original_index: Some(baseline.index_hash),
                     repository_id: None,
                     original_lock_id: None,
-                    endpoint_id: None,
                     flags: RequestedFlags {
                         inputs: vec![],
                         build_only: false,
@@ -2492,7 +2434,7 @@ mod tests {
     }
 
     #[test]
-    fn lost_push_result_after_delivery_requires_process_quiescence_to_resume() {
+    fn lost_push_result_after_delivery_is_uncertain_and_never_replayed() {
         for descendants in [false, true] {
             let (repo, state_dir, _system, _, _, _, candidate, fake, paths, _, _, _) = setup(false);
             let receiver = tempfile::tempdir().unwrap();
@@ -2525,12 +2467,10 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.exit_code(), 8);
-            let guidance = if descendants {
-                "verify the sender and any local receive hooks have stopped"
-            } else {
-                "use --resume only if it already points to the transaction commit"
-            };
-            assert!(error.to_string().contains(guidance), "{error}");
+            assert!(
+                error.to_string().contains("push outcome uncertain"),
+                "{error}"
+            );
             let store = JournalStore::new(active);
             let journal = store.load().unwrap();
             let delivered = git::remote_tip(
@@ -2541,77 +2481,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(delivered, journal.commit);
-            assert!(!journal.push_retryable);
             let resumed = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
-            assert_eq!(journal.push_process_quiescent, !descendants);
-            if descendants {
-                let error = resume(&fake, &store, &resumed, &paths).unwrap_err();
-                assert!(
-                    error
-                        .to_string()
-                        .contains("push process quiescence was not recorded")
-                );
-                assert!(store.exists());
-                assert!(
-                    !fake
-                        .calls
-                        .borrow()
-                        .iter()
-                        .filter(|call| call.args.first().is_some_and(|arg| arg == "push"))
-                        .nth(1)
-                        .is_some()
-                );
-                continue;
-            }
-
-            let unexpected = tempfile::tempdir().unwrap();
-            git(unexpected.path(), &["init", "--bare", "-q"]);
-            git(
-                repo.path(),
-                &[
-                    "remote",
-                    "set-url",
-                    "--push",
-                    "origin",
-                    unexpected.path().to_str().unwrap(),
-                ],
-            );
-            assert_eq!(
-                resume(&fake, &store, &resumed, &paths)
-                    .unwrap_err()
-                    .exit_code(),
-                9
-            );
-            assert!(
-                git::remote_tip(
-                    &SystemRunner,
-                    repo.path(),
-                    unexpected.path().to_str().unwrap(),
-                    "main"
-                )
-                .unwrap()
-                .is_none()
-            );
-            git(repo.path(), &["config", "--unset", "remote.origin.pushurl"]);
-            git(receiver.path(), &["update-ref", "-d", "refs/heads/main"]);
-            assert_eq!(
-                resume(&fake, &store, &resumed, &paths)
-                    .unwrap_err()
-                    .exit_code(),
-                9
-            );
-            git(
-                receiver.path(),
-                &[
-                    "update-ref",
-                    "refs/heads/main",
-                    delivered.as_deref().unwrap(),
-                ],
-            );
             assert!(
                 resume(&fake, &store, &resumed, &paths)
-                    .unwrap()
-                    .contains("verified push")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("reconcile manually")
             );
             assert_eq!(
                 fake.calls
@@ -2621,7 +2496,7 @@ mod tests {
                     .count(),
                 1
             );
-            assert!(!store.exists());
+            assert!(store.exists());
         }
     }
 
@@ -2764,7 +2639,7 @@ mod tests {
             (Phase::CommitStarted, Phase::Activated, [1, 0, 0], true),
             (Phase::Committed, Phase::CommitStarted, [1, 1, 0], false),
             (Phase::PushStarted, Phase::Committed, [1, 1, 0], true),
-            (Phase::Pushed, Phase::PushStarted, [1, 1, 1], true),
+            (Phase::Pushed, Phase::PushStarted, [1, 1, 1], false),
             (Phase::Completed, Phase::Pushed, [1, 1, 1], true),
         ] {
             let (repo, state_dir, _system, _, _, _, candidate, fake, paths, old, new, original) =
@@ -2863,6 +2738,27 @@ mod tests {
             );
 
             let state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+            if saved_phase == Phase::Committed {
+                git::git_text(
+                    &SystemRunner,
+                    repo.path(),
+                    [
+                        "config",
+                        "remote.origin.pushurl",
+                        "ssh://other.invalid/repository",
+                    ],
+                )
+                .unwrap();
+                let error = resume(&fake, &store, &state, &paths).unwrap_err();
+                assert!(error.to_string().contains("push URL changed"));
+                assert_eq!(effects(), [1, 1, 1, 0]);
+                git::git_text(
+                    &SystemRunner,
+                    repo.path(),
+                    ["config", "--unset", "remote.origin.pushurl"],
+                )
+                .unwrap();
+            }
             let result = resume(&fake, &store, &state, &paths);
             if !completes {
                 assert_eq!(result.unwrap_err().exit_code(), 9);
@@ -2883,7 +2779,7 @@ mod tests {
                 continue;
             }
 
-            assert!(result.unwrap().contains("verified push"));
+            assert!(result.unwrap().contains("pushed to"));
             assert_eq!(effects(), [1, 1, 1, 1], "{saved_phase:?}");
             assert_eq!(fs::read(&live).unwrap(), fake.candidate);
             assert_eq!(

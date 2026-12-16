@@ -27,7 +27,7 @@ pub struct Cli {
     /// Activate without committing; also disables pushing
     #[arg(long = "no-commit")]
     pub no_commit: bool,
-    /// Push the verified commit to a supported local bare upstream
+    /// Push the verified commit to the configured upstream branch (SSH, HTTPS or local)
     #[arg(long, conflicts_with_all = ["no_commit", "no_push"])]
     pub push: bool,
     /// Activate and commit locally without pushing (the default)

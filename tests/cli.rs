@@ -371,7 +371,7 @@ fn push_preflight_uses_the_exact_configured_path() {
     let stderr = String::from_utf8_lossy(&denied.stderr);
     assert_eq!(denied.status.code(), Some(3), "{stderr}");
     assert!(
-        stderr.contains("local HEAD does not match upstream"),
+        stderr.contains("upstream branch does not point to the starting commit"),
         "{stderr}"
     );
     assert!(tip(configured).is_empty());
@@ -401,7 +401,8 @@ fn push_preflight_uses_the_exact_configured_path() {
         commands.git(&repo, &["config", key, value]);
     }
     commands.git(&repo, &["config", "remote.origin.pushurl", configured]);
-    for key in ["remote.origin.url", "remote.origin.pushurl"] {
+    {
+        let key = "remote.origin.pushurl";
         commands.git(&repo, &["config", "--add", key, configured]);
         let rejected = update();
         let stderr = String::from_utf8_lossy(&rejected.stderr);
@@ -413,6 +414,40 @@ fn push_preflight_uses_the_exact_configured_path() {
         commands.git(&repo, &["config", "--unset-all", key]);
         commands.git(&repo, &["config", key, configured]);
     }
+    commands.git(&repo, &["config", "remote.origin.mirror", "true"]);
+    let rejected = update();
+    assert_eq!(rejected.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("mirror"));
+    commands.git(&repo, &["config", "--unset", "remote.origin.mirror"]);
+
+    // Exercise Git's SSH invocation offline. Only serve the fixture repository.
+    let ssh = root.join("fixture-ssh");
+    fs::write(&ssh, "#!/bin/sh\ntest \"$1\" = fixture.invalid || exit 1\ntest \"$2\" = \"git-upload-pack '/config'\" || exit 1\nexec git-upload-pack \"$FIXTURE_RECEIVER\"\n").unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    commands.git(
+        &repo,
+        &[
+            "config",
+            "remote.origin.pushurl",
+            "ssh://fixture.invalid/config",
+        ],
+    );
+    let checked = commands
+        .updater()
+        .env("XDG_STATE_HOME", &state)
+        .env("GIT_SSH", &ssh)
+        .env("GIT_SSH_VARIANT", "simple")
+        .env("FIXTURE_RECEIVER", configured)
+        .arg("--flake")
+        .arg(&repo)
+        .arg("--push")
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
     assert_eq!(tip(sibling), sibling_tip);
     assert!(!state.join("nixos-update/active").exists());
 }

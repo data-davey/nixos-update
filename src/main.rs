@@ -307,8 +307,7 @@ fn run(cli: Cli) -> i32 {
                                 | transaction::Phase::Activated
                                 | transaction::Phase::Committed
                                 | transaction::Phase::Pushed
-                        ) || (phase == transaction::Phase::PushStarted && journal.push_retryable)
-                        {
+                        ) {
                             let checkout = canonical_flake.to_string_lossy().replace('\'', "'\\''");
                             eprintln!(
                                 "After resolving the reported condition, run nixos-update --resume --flake '{checkout}'."

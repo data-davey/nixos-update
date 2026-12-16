@@ -91,10 +91,9 @@ of these guarantees.
 | Activate but leave the lock uncommitted | `nixos-update --no-commit` |
 | Resume a recoverable interrupted update | `nixos-update --resume` |
 
-By default, the tool uses `/etc/nixos` and the local hostname. It does not
-push to a Git remote unless explicitly requested with `--push`, which
-currently supports local bare repositories only. For GitHub, Gitea or
-other SSH/HTTPS remotes, push the local commit using your usual Git workflow.
+By default, the tool uses `/etc/nixos` and the local hostname and commits
+locally. Add `--push` to send the verified commit to the current branch’s
+configured upstream over SSH, HTTPS or a local Git transport.
 
 ## Is it right for you?
 
@@ -188,9 +187,9 @@ on the machine you intend to update, not on a remote deployment host.
 
 With no options, `nixos-update` uses `/etc/nixos` and the local hostname.
 It updates all inputs, activates the build, and commits the lock locally.
-Use `--push` to opt into pushing. Push mode requires a local bare repository
-whose branch already points to the starting commit. Run the tool on the
-machine you intend to update. `--host` selects a flake output for that machine.
+Use `--push` to opt into pushing. Push mode requires an upstream
+branch at the starting commit and read and write access to its push destination.
+Run the tool on the machine you intend to update. `--host` selects a flake output for that machine.
 
 | Option | Behaviour |
 | --- | --- |
@@ -201,7 +200,7 @@ machine you intend to update. `--host` selects a flake output for that machine.
 | `--dry-run` | Report input changes and, when there are changes, print the default update plan. It skips build and activation; the default plan does not push. |
 | `--build-only` | Build the candidate system without installing the lock, activating, committing, or pushing. The output path has no persistent GC root from this command. |
 | `--no-commit` | Activate and leave the updated lock uncommitted. Also skips push. |
-| `--push` | Activate, commit, and push to a supported local bare upstream. |
+| `--push` | Activate, commit, and push to the configured upstream branch using Git. |
 | `--no-push` | Activate and commit locally (explicit compatibility option; the default). |
 | `--resume` | Continue a recoverable transaction using its recorded host and options. Use its original checkout and state directory. |
 | `-h`, `--help` | Show help. |
@@ -223,12 +222,9 @@ nixos-update --flake . --input nixpkgs --build-only
 nixos-update --flake . --resume
 ```
 
-Run the last command only for an existing interrupted transaction. If you
-use an SSH or HTTPS upstream, run the default update and push the verified
-local commit through your usual Git workflow. For a supported local bare
-upstream, use `nixos-update --flake . --push` to opt into automatic push. After
-`--no-commit`, review and commit the modified lock before running another
-update.
+Run the last command only for an existing interrupted transaction. To include
+a push, use `nixos-update --flake . --push`. After `--no-commit`, review
+and commit the modified lock before running another update.
 
 ## Safety
 
@@ -241,7 +237,9 @@ update.
 - Linked worktrees, shallow and sparse checkouts, tracked symlinks,
   submodules, hidden index entries, source filters or Git attributes, and
   in-progress Git operations are unsupported. Inherited `GIT_*` environment
-  overrides other than `GIT_PAGER` are refused.
+  overrides other than `GIT_PAGER` are refused. Push transactions also
+  accept `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_ASKPASS`
+  and `GIT_TERMINAL_PROMPT`.
 - For activation, the checkout and private state directory must be on the
   same local Linux filesystem with atomic rename exchange and directory
   sync support. The updater needs write and search access to the checkout
@@ -251,10 +249,12 @@ update.
   mode bits are refused. The two system links must resolve to the same
   closure before an update. Trust the flake, its inputs, and any local Git
   hooks.
-- Automatic push supports one canonical absolute UTF-8 path to a local
-  bare repository, with identical fetch and push addresses and an existing
-  upstream branch at the starting commit. URL rewrites, mirror mode,
-  custom client push hooks, and transport helpers are unsupported.
+- Push uses the checked-out branch’s configured remote and merge ref.
+  Git resolves the push URL and handles transport, credential helpers,
+  SSH configuration and hooks as the updater account. Configure one push
+  destination on a non-mirror remote. Its full upstream branch ref must
+  be readable there, including when a separate push URL is configured.
+  Keep the remote configuration and upstream branch stable during the update.
 
 ### Safeguards and failure handling
 
@@ -271,7 +271,9 @@ and both `/run/current-system` and `/nix/var/nix/profiles/system` pointing
 to the built closure. Service health and booting a new generation are
 outside that check. After activation, the updater verifies the commit's
 parent, changed path, and lock contents. With `--push`, it uses a non-forced
-push and reads the upstream branch tip back to verify the result at that moment.
+push of that commit ID to the full branch ref. The updater checks the upstream
+tip before dispatch and records success when Git acknowledges the push. Other
+writers can change the branch between the check and the push or after it.
 
 Use one updater account and state directory, and pause other writers
 during an update. The host and repository locks are advisory. Independent
@@ -300,12 +302,17 @@ and state directory. Completed or aborted records are moved to
 An interrupted switch or commit can have side effects even when the
 journal lacks a successful result. If the journal records a verified local
 commit and the push was never dispatched, `--resume` can push once it
-revalidates the transaction and upstream. After dispatch, automatic
-recovery requires evidence that the sender and local receive processes
-stopped. Resume can verify delivery if the bound branch already points to
-the transaction commit. If the branch still points to the original commit,
-resume can retry after a recorded receiver rejection. If recovery is
-refused, follow these steps.
+revalidates the transaction and upstream. A durable `Pushed` receipt lets
+resume finish locally. If the journal records `PushStarted` without that
+receipt, resume stops for manual reconciliation. A lost connection can
+hide a successful remote update. Both a rejection and an uncertain result
+leave the activated system, local commit and journal in place.
+
+Journal schema 3 records the remote name, upstream branch and a digest of
+the effective push URL. Version 2 local-only transactions can resume. For
+a pending version 2 push transaction, use manual recovery to preserve the
+original destination binding. Older or unreadable state also requires
+manual recovery.
 
 1. Stop other writers and confirm that the previous updater and its
    children, including switch processes and Git hooks, have stopped.
