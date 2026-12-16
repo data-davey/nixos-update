@@ -86,13 +86,8 @@ pub struct Journal {
     pub built_closure: Option<PathBuf>,
     pub host: String,
     pub branch: Option<String>,
-    pub upstream: Option<String>,
-    #[serde(default)]
-    pub upstream_remote: Option<String>,
-    #[serde(default)]
-    pub upstream_branch: Option<String>,
-    #[serde(default)]
-    pub upstream_url: Option<String>,
+    #[serde(rename = "push_target")]
+    pub upstream: Option<crate::git::Upstream>,
     pub original_system: SystemSnapshot,
     pub activated_system: Option<SystemSnapshot>,
     pub switch_exit: Option<i32>,
@@ -102,16 +97,11 @@ pub struct Journal {
     pub repository_id: Option<FileIdentity>,
     pub original_lock_id: Option<FileIdentity>,
     pub exchange: Option<LockExchange>,
-    pub endpoint_id: Option<FileIdentity>,
-    pub push_retryable: bool,
-    #[serde(default)]
-    pub push_process_quiescent: bool,
     pub flags: RequestedFlags,
     pub phase: Phase,
     #[serde(default)]
     pub recovery_from: Option<Phase>,
     pub commit: Option<String>,
-    pub push_destination: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,15 +110,11 @@ pub struct JournalStart {
     pub original_head: String,
     pub host: String,
     pub branch: Option<String>,
-    pub upstream: Option<String>,
-    pub upstream_remote: Option<String>,
-    pub upstream_branch: Option<String>,
-    pub upstream_url: Option<String>,
+    pub upstream: Option<crate::git::Upstream>,
     pub original_system: SystemSnapshot,
     pub original_index: Option<String>,
     pub repository_id: Option<FileIdentity>,
     pub original_lock_id: Option<FileIdentity>,
-    pub endpoint_id: Option<FileIdentity>,
     pub flags: RequestedFlags,
 }
 
@@ -203,7 +189,7 @@ impl JournalStore {
             .unwrap_or_default()
             .as_nanos();
         let journal = Journal {
-            schema_version: 2,
+            schema_version: 3,
             transaction_id: format!("{}-{now}", std::process::id()),
             repository: start.repository,
             original_head: start.original_head,
@@ -213,9 +199,6 @@ impl JournalStore {
             host: start.host,
             branch: start.branch,
             upstream: start.upstream,
-            upstream_remote: start.upstream_remote,
-            upstream_branch: start.upstream_branch,
-            upstream_url: start.upstream_url,
             original_system: start.original_system,
             activated_system: None,
             switch_exit: None,
@@ -224,15 +207,11 @@ impl JournalStore {
             original_index: start.original_index,
             repository_id: start.repository_id,
             original_lock_id: start.original_lock_id,
-            endpoint_id: start.endpoint_id,
             exchange: None,
-            push_retryable: false,
-            push_process_quiescent: false,
             flags: start.flags,
             phase: Phase::Prepared,
             recovery_from: None,
             commit: None,
-            push_destination: None,
         };
         pending.save(&journal)?;
         checkpoint(Boundary::PublishRename).map_err(|source| self.io_error(source))?;
@@ -254,11 +233,16 @@ impl JournalStore {
             validate_private(path, false).map_err(|source| self.io_error(source))?;
         }
         let bytes = fs::read(&self.journal_path).map_err(|source| self.io_error(source))?;
-        let journal: Journal =
+        let mut journal: Journal =
             serde_json::from_slice(&bytes).map_err(|e| JournalError::Corrupt(e.to_string()))?;
-        if journal.schema_version != 2 {
+        // Version 2 bound pushes to a local directory inode. Preserve that
+        // contract by leaving pending legacy pushes for manual recovery.
+        if journal.schema_version == 2 && journal.flags.no_push {
+            journal.schema_version = 3;
+        }
+        if journal.schema_version != 3 {
             return Err(JournalError::Corrupt(format!(
-                "unsupported schema version {}",
+                "unsupported schema version {} for this transaction; preserve and reconcile the journal manually",
                 journal.schema_version
             )));
         }
@@ -400,6 +384,8 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
             )
         });
     if invalid_recovery
+        || journal.flags.no_push != journal.upstream.is_none()
+        || (matches!(phase, Phase::PushStarted | Phase::Pushed) && journal.flags.no_push)
         || (after_activation && !verified_switch)
         || (requires_commit && journal.commit.is_none())
     {
@@ -569,7 +555,7 @@ mod tests {
             inputs: vec!["nixpkgs".into()],
             build_only: false,
             no_commit: false,
-            no_push: false,
+            no_push: true,
         }
     }
 
@@ -584,15 +570,11 @@ mod tests {
                     original_head: "deadbeef".into(),
                     host: "host".into(),
                     branch: Some("main".into()),
-                    upstream: Some("origin/main".into()),
-                    upstream_remote: Some("origin".into()),
-                    upstream_branch: Some("main".into()),
-                    upstream_url: Some("file:///tmp/remote".into()),
+                    upstream: None,
                     original_system: SystemSnapshot::default(),
                     original_index: None,
                     repository_id: None,
                     original_lock_id: None,
-                    endpoint_id: None,
                     flags: flags(),
                 },
                 b"old-lock",
@@ -640,14 +622,10 @@ mod tests {
                     host: "host".into(),
                     branch: None,
                     upstream: None,
-                    upstream_remote: None,
-                    upstream_branch: None,
-                    upstream_url: None,
                     original_system: SystemSnapshot::default(),
                     original_index: None,
                     repository_id: None,
                     original_lock_id: None,
-                    endpoint_id: None,
                     flags: flags(),
                 },
                 b"old",
@@ -668,15 +646,28 @@ mod tests {
             host: "fixture".into(),
             branch: Some("main".into()),
             upstream: None,
-            upstream_remote: None,
-            upstream_branch: None,
-            upstream_url: None,
             original_system: SystemSnapshot::default(),
             original_index: None,
             repository_id: None,
             original_lock_id: None,
-            endpoint_id: None,
             flags: flags(),
+        }
+    }
+
+    #[test]
+    fn legacy_push_binding_requires_manual_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().join("active"));
+        let journal = store.create(start(), b"old", b"new").unwrap();
+        let mut legacy = serde_json::to_value(journal).unwrap();
+        legacy.as_object_mut().unwrap().remove("push_target");
+        legacy["upstream"] = "team/main".into();
+        legacy["schema_version"] = 2.into();
+        legacy["push_retryable"] = true.into();
+        for no_push in [false, true] {
+            legacy["flags"]["no_push"] = no_push.into();
+            fs::write(&store.journal_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert_eq!(store.load().is_ok(), no_push);
         }
     }
 

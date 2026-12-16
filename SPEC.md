@@ -66,15 +66,15 @@ With --no-commit, leave the updated lock deliberately uncommitted and report tha
 
 ### 4.4 Push
 
-Only with --push, push the immutable commit ID to one existing full upstream branch ref using an ordinary non-force push. Initially accept only one canonical local bare repository with identical effective read and write paths. Bind all operations to that endpoint, recheck configuration and the expected original tip immediately before dispatch, and isolate dispatch from repository URL changes. Verify the exact tip at the same endpoint and ref and suppress unrelated ref, tag and submodule pushes. Remote verification is an observation. Other writers can move the branch between requests. Preserve the local commit and journal on failure or uncertainty.
+With --push, let Git handle SSH, HTTPS or local transport and authentication from the checkout. Require one push destination on a non-mirror remote. Recheck the configured upstream, effective push URL digest and original tip before dispatch. Send only the verified commit ID to the full upstream branch ref without force, tag following or submodule pushes. Record Git’s successful exit as the push receipt. Preserve activation, local commit and journal on rejection or uncertainty.
 
 ## 5. Recovery and transaction state
 
-Use durable intent and observed outcome for each side effect. The main path is Prepared, BuildStarted, Built, LockInstallStarted, LockInstalled, ActivationStarted, Activated, CommitStarted, Committed, PushStarted, Pushed and Completed, with branches for Aborted, RecoveryRequired and modes that omit commit or push. The detailed invariants and recovery policy are in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
+Use durable intent and observed outcome for each side effect. The main path is Prepared, BuildStarted, Built, LockInstallStarted, LockInstalled, ActivationStarted, Activated, CommitStarted, Committed, PushStarted, Pushed and Completed, with branches for Aborted, RecoveryRequired and modes that omit commit or push. See the [operational recovery instructions](README.md#resume-and-manual-recovery).
 
-Resume only when durable evidence and fresh observations justify the next transition. Preserve original, candidate and displaced lock data and root the closure until known completion or manual reconciliation. A missing activation receipt or uncertain hook execution requires a manual stop. If an interrupted push already has the expected tip at the bound ref, record the observed effect and skip dispatch. A verified local rejection may permit a push-only retry. Unknown prior work at the original ref requires manual inspection. Never force-push or create a duplicate commit on resume.
+Resume only when durable evidence and fresh observations justify the next transition. Preserve original, candidate and displaced lock data and root the closure until known completion or manual reconciliation. A missing activation receipt or uncertain hook execution requires a manual stop. A durable Committed record permits a first push after revalidation. PushStarted without a durable Pushed receipt requires manual reconciliation, including when the server may already have accepted the commit. Pushed permits local completion. Never force-push or create a duplicate commit on resume.
 
-Publish a complete journal before live effects, and retire a complete terminal journal by moving it out of the active slot. Legacy or corrupt active state blocks fresh mutation. Supervise the direct child and Linux-adopted descendants. Bound waits after cancellation or direct-child exit, preserve the active intent if process ownership is uncertain, and require recorded process quiescence before reconciling an interrupted push automatically. Document the evidence and manual steps for inspecting NixOS generations and choosing a rollback, preserving or restoring a lock under exclusive access, inspecting a commit, retrying a push and archiving reconciled state.
+Publish a complete journal before live effects, and retire a complete terminal journal by moving it out of the active slot. Legacy or corrupt active state blocks fresh mutation. Supervise the direct child and Linux-adopted descendants. Bound waits after cancellation or direct-child exit, and preserve the active intent if process ownership is uncertain. Document the evidence and manual steps for inspecting NixOS generations and choosing a rollback, preserving or restoring a lock under exclusive access, inspecting a commit, retrying a push and archiving reconciled state.
 
 ## 6. Architecture
 
@@ -94,8 +94,8 @@ Updates: nixpkgs abc1234 -> def5678
 Build: successful
 Activation: verified
 Commit: 123abcd
-Push: verified origin/main
-Complete: activated configuration and remote lock file match.
+Push: accepted by origin refs/heads/main
+Complete: activated, committed and pushed.
 ```
 
 ## 8. Testing and acceptance criteria

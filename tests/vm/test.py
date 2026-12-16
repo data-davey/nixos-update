@@ -66,7 +66,7 @@ def test_recovery(phase):
           'nixos-update --resume --flake /home/updater/target' \
           > "/tmp/resumed-$phase"
 
-        grep -F 'verified push' "/tmp/resumed-$phase"
+        grep -F 'pushed to' "/tmp/resumed-$phase"
 
         # Recovery must not repeat the build.
         if grep -F 'Build:' "/tmp/resumed-$phase"; then

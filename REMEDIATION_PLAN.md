@@ -2,6 +2,8 @@
 
 **Status:** Proposed for maintainer approval. This plan covers the implementation reviewed at `0fc60fd`. The proposed command behavior, filesystem mechanisms and support matrix require implementation and validation before release.
 
+The push transport and retry proposals below are historical. The current push contract and manual recovery procedure supersede them. [Specification](SPEC.md) · [Operator instructions](README.md#resume-and-manual-recovery)
+
 ## 1. Root causes and existing architecture
 
 | Finding | Root cause and consequence |
