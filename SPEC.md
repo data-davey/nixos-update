@@ -13,20 +13,23 @@ Initial target: a local NixOS workstation with `/etc/nixos`, a tracked `flake.ni
 ```text
 nixos-update [OPTIONS]
   --flake PATH          Flake directory (default /etc/nixos)
-  --host NAME           NixOS configuration (default local hostname)
+  --host NAME           NixOS configuration (repeatable in build-only and publish)
+  --all-hosts           Select every candidate configuration in build-only or publish
   --input NAME          Update only this input; repeatable
   --check               Check for input changes; no live lock mutation
   --dry-run             Preview candidate changes and intended operations
-  --build-only          Build candidate without activation, commit or push
+  --list-hosts          List configurations in the committed flake with its existing lock
+  --build-only          Build selected configurations without activation, commit or push
+  --publish             Validate selected configurations and commit the lock without activation
   --no-commit           Activate without committing or pushing
-  --push                Activate, commit and push to a supported upstream
-  --no-push             Activate and commit locally (the default)
+  --push                Push the verified update or publication to a supported upstream
+  --no-push             Commit locally (the default)
   --resume              Resume a recorded interrupted transaction
   --help
   --version
 ```
 
-Default: update all inputs, activate and commit locally without pushing. `--push` is opt-in, conflicts with `--no-commit` and `--no-push`, and is accepted only in normal update mode. The journal retains the original push decision on resume. `--check`, `--dry-run`, `--build-only`, and `--resume` are mutually exclusive. Reject options that have no meaningful effect in the selected mode (e.g. --input with --resume). Check and dry-run may fetch upstream metadata and write Nix caches; neither changes the live lock, Git index, refs, working tree or running system. Dry-run is a plan, not proof that a build will succeed. Build-only may populate the Nix store but does not change the live lock, system profile or Git state. No interactive confirmation by default; allow native sudo/Git authentication prompts in a terminal. Never bypass authentication.
+By default, update all inputs, activate the local host and commit locally. `--push` is opt-in in update and publication. It conflicts with `--no-commit` and `--no-push`. The journal retains the operation and push decision on resume. `--check`, `--dry-run`, `--list-hosts`, `--build-only`, `--publish`, and `--resume` are mutually exclusive. Allow repeated `--host` or `--all-hosts` in build-only and publish. The two selectors conflict. Require explicit host selection and a commit for publication. Discovery, check, dry-run and build-only may fetch inputs or populate Nix caches and the store. They leave the live lock, Git index, refs, working tree and profiles intact.
 
 Exit codes: 0 success (including no changes), 2 invalid arguments/configuration, 3 failed preflight, 4 input resolution failure, 5 build failure, 6 activation failure, 7 commit failure, 8 push failure, 9 recovery or concurrency conflict. In check mode report available updates in text; do not treat them as failures.
 
@@ -54,6 +57,8 @@ Display old/new revision abbreviations where applicable. If unchanged, exit succ
 
 Both build modes evaluate a private Git materialisation of the original commit with the candidate bytes at the actual `flake.lock` path. Preserve the supported Git-source metadata and test equivalence against a disposable live candidate. Reject mutable external inputs and unproven relative-input layouts. Use pure locked evaluation with no implicit lock-file updates or flake configuration changes. Build-only leaves the live repository and system untouched.
 
+`--list-hosts` enumerates the keys of the exact top-level `nixosConfigurations` output using the verified committed source and its existing lock. Discovery skips input resolution and does not force individual configuration values. For changed inputs, build-only discovers keys in the candidate, validates the complete selection before building, and checks every selected system sequentially using the same source and lock. Treat dotted names as single keys. Reject unknown and unsupported names and empty all-host selections. Verify each rooted output against the configured local Nix store without invoking target binaries. Report verified, failed and unbuilt hosts as applicable. An unchanged-input result makes no host validation claim.
+
 In normal mode, build, verify and root the exact local-store closure before touching the live lock. Revalidate the original Git, lock and system baseline, then install the candidate by preserving exchange on a supported filesystem. Verify both sides and retain the displaced file. A build failure leaves the original live lock untouched. After install intent, conflicting or uncertain state requires reconciliation. There is no automatic restore write.
 
 Immediately before activation, verify the original boot, generation/profile and current-system identity. Use trusted `nixos-rebuild switch --store-path` with the recorded closure and narrow sudo invocation. Persist activation intent before dispatch. Record verified activation only with an observed successful exit and independent confirmation of both system targets at the expected closure. Link equality alone cannot establish successful activation. Service health and reboot are separate observations. On failure or uncertainty, retain the journal and provide manual guidance without switching or rolling back automatically.
@@ -68,13 +73,19 @@ With --no-commit, leave the updated lock deliberately uncommitted and report tha
 
 With --push, let Git handle SSH, HTTPS or local transport and authentication from the checkout. Require one push destination on a non-mirror remote. Recheck the configured upstream, effective push URL digest and original tip before dispatch. Send only the verified commit ID to the full upstream branch ref without force, tag following or submodule pushes. Record Git’s successful exit as the push receipt. Preserve activation, local commit and journal on rejection or uncertainty.
 
+### 4.5 Publish
+
+Build and root every selected candidate closure before installing the lock by preserving exchange. Commit only the lock using the same Git verification as a local update. Evaluate and build the selected configurations against the immutable commit ID and its exact lock. With `--all-hosts`, require the clean commit to expose the frozen candidate host set. Record the exact commit and its verified outputs before local completion or push. Preserve the commit and journal on failure. Publication never reads or changes local system profiles and requires no sudo or rebuild executable.
+
 ## 5. Recovery and transaction state
 
 Use durable intent and observed outcome for each side effect. The main path is Prepared, BuildStarted, Built, LockInstallStarted, LockInstalled, ActivationStarted, Activated, CommitStarted, Committed, PushStarted, Pushed and Completed, with branches for Aborted, RecoveryRequired and modes that omit commit or push. See the [operational recovery instructions](README.md#resume-and-manual-recovery).
 
-Resume only when durable evidence and fresh observations justify the next transition. Preserve original, candidate and displaced lock data and root the closure until known completion or manual reconciliation. A missing activation receipt or uncertain hook execution requires a manual stop. A durable Committed record permits a first push after revalidation. PushStarted without a durable Pushed receipt requires manual reconciliation, including when the server may already have accepted the commit. Pushed permits local completion. Never force-push or create a duplicate commit on resume.
+Record the operation before dispatching a build. For publish, proceed from LockInstalled directly to CommitStarted. Committed permits first clean revision validation. RevisionValidationStarted records its intent, and RevisionValidated permits local completion or the first requested push. A failed or interrupted validation requires inspection. Local activation retains its switch phases and can proceed from Committed to its first requested push. Abort, reconciliation and diagnostics follow the recorded operation.
 
-Publish a complete journal before live effects, and retire a complete terminal journal by moving it out of the active slot. Legacy or corrupt active state blocks fresh mutation. Supervise the direct child and Linux-adopted descendants. Bound waits after cancellation or direct-child exit, and preserve the active intent if process ownership is uncertain. Document the evidence and manual steps for inspecting NixOS generations and choosing a rollback, preserving or restoring a lock under exclusive access, inspecting a commit, retrying a push and archiving reconciled state.
+Resume only when durable evidence and fresh observations justify the next transition. Preserve original, candidate and displaced lock data and root the closures until known completion or manual reconciliation. A missing activation receipt or uncertain hook execution requires a manual stop. PushStarted without a durable Pushed receipt requires manual reconciliation, including when the server may have accepted the commit. Pushed permits local completion. Never force-push or create a duplicate commit on resume.
+
+Sync the directories that make the state path reachable, then publish a complete journal before live effects. Retire a complete terminal journal by moving it out of the active slot. Validate phase, operation and required receipts before either continuation or retirement. Interpret supported older journals as local activation only. Incomplete legacy or corrupt active state blocks fresh mutation. Supervise the direct child and Linux-adopted descendants. Bound waits after cancellation or direct-child exit, and preserve the active intent if process ownership is uncertain.
 
 ## 6. Architecture
 
@@ -132,7 +143,7 @@ Implement incrementally: CLI/runner and Git preflight; candidate resolution/diff
 
 ## 10. Non-goals / future work
 
-No multi-host fleet deployment, automatic scheduling, package-level updates, automatic merge/rebase, unattended privilege escalation, remote builders management, automatic reboot, automatic health-check rollback or GUI in v0.1. Future features may include JSON output, configurable health checks and multi-host workflows, but must not expand MVP scope implicitly.
+No multi-host fleet deployment, automatic scheduling, package-level updates, automatic merge/rebase, unattended privilege escalation, remote builders management, automatic reboot, automatic health-check rollback or GUI in v0.1.
 
 ## 11. Definition of done
 

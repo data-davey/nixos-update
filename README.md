@@ -104,7 +104,10 @@ of these guarantees.
 | --- | --- |
 | Check whether input updates are available | `nixos-update --check` |
 | Preview the changes and update plan | `nixos-update --dry-run` |
+| List configuration names from the committed flake | `nixos-update --list-hosts` |
 | Test whether the new system builds, without activating it | `nixos-update --build-only` |
+| Validate an input update across selected configurations | `nixos-update --build-only --host web --host db` |
+| Validate and commit a lock update for selected configurations | `nixos-update --publish --host web --host db` |
 | Update, activate and commit locally | `nixos-update` |
 | Update just one input | `nixos-update --input nixpkgs` |
 | Activate but leave the lock uncommitted | `nixos-update --no-commit` |
@@ -116,10 +119,10 @@ configured upstream over SSH, HTTPS or a local Git transport.
 
 ## Is it right for you?
 
-The tool is intended for a **single NixOS machine with a clean, writable,
-Git-managed flake configuration**. It uses the installed Nix, Git and
-`nixos-rebuild` tools rather than replacing them. Run it as an ordinary user;
-only system activation requires sudo.
+Local activation runs on a NixOS machine with a clean, writable,
+Git-managed flake configuration. Discovery, build-only and publication can
+run on a Linux coordinator with Nix and Git. Run as an
+ordinary user. System activation uses the installed `nixos-rebuild` and sudo.
 
 It is not a package-by-package updater, a fleet deployment tool, an
 unattended update service or an automatic rollback/health-check system.
@@ -213,35 +216,58 @@ Run the tool on the machine you intend to update. `--host` selects a flake outpu
 | Option | Behaviour |
 | --- | --- |
 | `--flake PATH` | Use this Git repository root. Defaults to `/etc/nixos`. |
-| `--host NAME` | Select `nixosConfigurations.<NAME>`. Defaults to the local hostname. |
+| `--host NAME` | Select `nixosConfigurations.<NAME>`. Defaults to the local hostname for update or build-only. Repeat with `--build-only` or `--publish`. |
+| `--all-hosts` | Select every NixOS configuration in the candidate. Use with `--build-only` or `--publish`. Conflicts with `--host`. |
 | `--input NAME` | Update a locked input. Repeat to select multiple inputs. Use slash-separated names for nested inputs. Omit to update all inputs. |
 | `--check` | Report input changes, if any, without writing the live lock. |
 | `--dry-run` | Report input changes and, when there are changes, print the default update plan. It skips build and activation; the default plan does not push. |
-| `--build-only` | Build the candidate system without installing the lock, activating, committing, or pushing. The output path has no persistent GC root from this command. |
+| `--list-hosts` | List configuration names from the committed checkout using its existing lock. Skip input updates and builds. |
+| `--build-only` | Build the selected systems against one private candidate lock. Keep the live lock, system profiles and Git state intact. Output roots are temporary. |
+| `--publish` | Build the selected systems, commit only `flake.lock`, then validate the exact clean commit. Requires explicit host selection. |
 | `--no-commit` | Activate and leave the updated lock uncommitted. Also skips push. |
-| `--push` | Activate, commit, and push to the configured upstream branch using Git. |
-| `--no-push` | Activate and commit locally (explicit compatibility option; the default). |
-| `--resume` | Continue a recoverable transaction using its recorded host and options. Use its original checkout and state directory. |
+| `--push` | Push the verified update or publication commit to the configured upstream using Git. |
+| `--no-push` | Keep the commit local (the default). |
+| `--resume` | Continue a recoverable transaction using its recorded operation, hosts and options. Use its original checkout and state directory. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the installed version. |
 
-Choose at most one of `--check`, `--dry-run`, `--build-only`, and
-`--resume`. The three Git switches apply only to the normal update mode. `--push` conflicts with `--no-commit` and `--no-push`.
-`--host` is unavailable with `--check` and `--resume`, and `--input` is
-unavailable with `--resume`. A valid run with no input changes exits
+Choose at most one of `--check`, `--dry-run`, `--list-hosts`, `--build-only`,
+`--publish`, and `--resume`. Use `--no-commit` only with local activation.
+`--push` conflicts with `--no-commit` and `--no-push`.
+`--host` is unavailable with `--check`, `--list-hosts`, and `--resume`.
+`--input` is unavailable with `--list-hosts` and `--resume`. A valid run with no input changes exits
 successfully without building, activating, committing, or pushing. A
 successful `--check` also exits zero when changes are available. Preview
 and check can fetch input metadata and write to Nix caches.
+
+For changed inputs, build-only discovers configuration keys in the private
+candidate and verifies the selection before starting any build. Names can
+contain ASCII letters, digits, underscores, dots and hyphens. The command
+reports the hosts it verified and stops at the first failure. Nix chooses
+builders and substitutes using its configuration. An unchanged-input run
+reports the input result without validating any host.
+
+Publication follows the same candidate build process, then installs and
+commits the exact lock. It builds the selected outputs at the clean commit
+before reporting success or pushing. A flake can use Git revision metadata
+to produce different outputs between these two builds. With `--all-hosts`,
+the committed host set must match the candidate host set. Publication and
+its recovery leave the coordinator's system profiles intact and require
+no sudo or rebuild executable. Deployment is a separate operator action.
 
 Additional examples (run independently from your configuration checkout):
 use `--input nixpkgs` only if your lock contains that input.
 
 ```sh
 nixos-update --flake . --input nixpkgs --build-only
+nixos-update --flake . --list-hosts
+nixos-update --flake . --build-only --all-hosts
+nixos-update --flake . --publish --host web --host db
+nixos-update --flake . --publish --all-hosts --push
 nixos-update --flake . --resume
 ```
 
-Run the last command only for an existing interrupted transaction. To include
+Use `--resume` for an existing interrupted transaction. To include
 a push, use `nixos-update --flake . --push`. After `--no-commit`, review
 and commit the modified lock before running another update.
 
@@ -259,14 +285,14 @@ and commit the modified lock before running another update.
   overrides other than `GIT_PAGER` are refused. Push transactions also
   accept `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_ASKPASS`
   and `GIT_TERMINAL_PROMPT`.
-- For activation, the checkout and private state directory must be on the
+- For activation and publication, the checkout and private state directory must be on the
   same local Linux filesystem with atomic rename exchange and directory
   sync support. The updater needs write and search access to the checkout
   directory and, when committing, its `.git` directory. The lock must be
   owned by the updater, have a single hard link, and allow inspection of
   extended attributes. Locks with extended attributes, ACLs, or special
-  mode bits are refused. The two system links must resolve to the same
-  closure before an update. Trust the flake, its inputs, and any local Git
+  mode bits are refused. For activation, the two system links must resolve
+  to the same closure before an update. Trust the flake, its inputs, and any local Git
   hooks.
 - Push uses the checked-out branch’s configured remote and merge ref.
   Git resolves the push URL and handles transport, credential helpers,
@@ -277,13 +303,13 @@ and commit the modified lock before running another update.
 
 ### Safeguards and failure handling
 
-The updater checks checkout permissions, system identity, rebuild support,
-and rename exchange in private state before starting the system build or
-creating the journal. It snapshots the committed source and builds with the
-candidate lock in that snapshot. Before replacing the live lock, it keeps the
-built closure alive with a Nix GC root and records the original and candidate
-locks. A build failure leaves the live lock in place. Once installation
-starts, the exchange can leave the old lock under `displaced.lock` in the journal.
+Before activation or publication, the updater checks checkout permissions
+and rename exchange support in private state. Local activation also checks
+system identity and the installed rebuild executable. The updater builds
+from a private snapshot containing the candidate lock. Before replacing the
+live lock, it roots the built closures and records the original and candidate
+locks. A build failure leaves the live lock in place. Installation retains
+the original lock under `displaced.lock` in the journal.
 
 Activation verification requires a successful switch exit, the same boot,
 and both `/run/current-system` and `/nix/var/nix/profiles/system` pointing
@@ -313,25 +339,31 @@ concurrency, transaction state, or recovery errors.
 The active journal is in `$XDG_STATE_HOME/nixos-update/active`, or
 `~/.local/state/nixos-update/active` if `XDG_STATE_HOME` is unset. The state
 directory must be private and outside the checkout. A pending journal
-blocks new updates in that state directory, even from another checkout.
+blocks new activations and publications in that state directory, even from
+another checkout.
 Use `--resume` with the recorded checkout and the original updater account
 and state directory. Completed or aborted records are moved to
 `retired-<transaction-id>` under the same state root.
 
 An interrupted switch or commit can have side effects even when the
-journal lacks a successful result. If the journal records a verified local
-commit and the push was never dispatched, `--resume` can push once it
-revalidates the transaction and upstream. A durable `Pushed` receipt lets
-resume finish locally. If the journal records `PushStarted` without that
-receipt, resume stops for manual reconciliation. A lost connection can
-hide a successful remote update. Both a rejection and an uncertain result
-leave the activated system, local commit and journal in place.
+journal lacks a successful result. During publication, a durable
+`Committed` record lets resume start clean revision validation without
+repeating the commit. A failed or interrupted validation keeps the
+commit, build roots and journal for inspection. A durable
+`RevisionValidated` record lets a requested push proceed after revalidation.
+Local activation can proceed from its verified commit.
 
-Journal schema 3 records the remote name, upstream branch and a digest of
-the effective push URL. Version 2 local-only transactions can resume. For
-a pending version 2 push transaction, use manual recovery to preserve the
-original destination binding. Older or unreadable state also requires
-manual recovery.
+A durable `Pushed` receipt lets resume finish locally. `PushStarted`
+without that receipt requires manual reconciliation. A lost connection
+can hide a successful remote update. Rejection and uncertainty preserve
+the local commit and journal.
+
+Journal schema 4 records the operation and, when applicable, the
+frozen host selection, rooted candidate and clean revision outputs,
+upstream binding and push receipt. Fully evidenced schema 3 records and
+schema 2 local-only records are interpreted as local activation.
+Incomplete legacy records, version 2 pushes and legacy push-enabled
+terminal records without a durable push receipt require manual recovery.
 
 1. Stop other writers and confirm that the previous updater and its
    children, including switch processes and Git hooks, have stopped.
@@ -340,8 +372,8 @@ manual recovery.
    original lock, candidate lock, and any displaced lock against the live
    bytes.
 2. Inspect `git status`, the staged and unstaged diffs, and any resulting
-   commit by ID. Check both system links, the NixOS generations, logs, and
-   affected services. Matching links alone cannot establish that an
+   commit by ID. For local activation, check both system links, the NixOS
+   generations, logs, and affected services. Matching links alone cannot establish that an
    interrupted switch succeeded. If reverting the system, verify the
    intended generation before using the system's rollback procedure,
    then check the active generation and services.
@@ -352,7 +384,10 @@ manual recovery.
    third lock version for inspection. If keeping the candidate, verify
    the parent, changed path, and lock blob of any existing commit before
    deciding whether to commit manually.
-4. For a pending push, independently verify the destination, full branch
+4. For publication, verify the intended immutable commit and validate
+   its selected NixOS outputs before pushing it manually. With `--all-hosts`,
+   compare its host inventory with the journaled selection. For a pending
+   push, independently verify the destination, full branch
    ref, and its tip. If the verified transaction commit is already the
    tip, record the result. If the tip is still the expected base, push
    the verified commit to that ref without force and check the tip again.

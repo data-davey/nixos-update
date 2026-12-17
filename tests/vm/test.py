@@ -1,3 +1,6 @@
+from shlex import quote
+
+
 def setup_environment():
     machine.succeed(
         "bash /etc/nixos-update-test/setup.sh"
@@ -9,25 +12,32 @@ def test_build_only():
         set -eux
 
         LOCK_BEFORE=$(sha256sum /home/updater/target/flake.lock)
+        INDEX_BEFORE=$(sha256sum /home/updater/target/.git/index)
+        REFS_BEFORE=$(su - updater -c 'git -C /home/updater/target show-ref')
         SYSTEM_BEFORE=$(readlink /run/current-system)
+        PROFILE_BEFORE=$(readlink /nix/var/nix/profiles/system)
 
+        HOSTS=$(su - updater -c 'nixos-update --flake /home/updater/target --list-hosts')
+        test "$HOSTS" = "$(printf 'vm\nvm.peer\n')"
         su - updater -c \
-          'nixos-update --flake /home/updater/target --host vm --build-only --input test-input'
+          'nixos-update --flake /home/updater/target --build-only --all-hosts --input test-input' \
+          | grep -Fx 'Build-only: verified vm, vm.peer.'
 
         test "$LOCK_BEFORE" = "$(sha256sum /home/updater/target/flake.lock)"
+        test "$INDEX_BEFORE" = "$(sha256sum /home/updater/target/.git/index)"
+        test "$REFS_BEFORE" = "$(su - updater -c 'git -C /home/updater/target show-ref')"
         test "$SYSTEM_BEFORE" = "$(readlink /run/current-system)"
+        test "$PROFILE_BEFORE" = "$(readlink /nix/var/nix/profiles/system)"
     """)
 
 
-def publish_second_update():
-    machine.succeed(r"""
+def advance_input(marker):
+    machine.succeed("marker=" + quote(marker) + "\n" + r"""
         set -eux
 
-        su - updater -c \
-          "printf 'resumed generation marker\n' > /home/updater/input-work/marker"
+        printf '%s\n' "$marker" | runuser -u updater -- tee /home/updater/input-work/marker >/dev/null
 
-        su - updater -c \
-          "git -C /home/updater/input-work commit -qam 'second input update'"
+        runuser -u updater -- git -C /home/updater/input-work commit -qam "$marker"
 
         su - updater -c \
           'git -C /home/updater/input-work push -q origin main'
@@ -122,6 +132,58 @@ def test_no_changes():
     """)
 
 
+def test_publish_recovery():
+    machine.succeed(r"""
+        set -eu
+
+        target_git() {
+            runuser -u updater -- git -C /home/updater/target "$@"
+        }
+
+        remote_tip() {
+            su - updater -c 'git --git-dir=/home/updater/target.git rev-parse refs/heads/main'
+        }
+
+        BASE_COMMIT=$(target_git rev-parse HEAD)
+        SYSTEM_BEFORE=$(readlink /run/current-system)
+        PROFILE_BEFORE=$(readlink /nix/var/nix/profiles/system)
+        MARKER_BEFORE=$(cat /etc/nixos-update-marker)
+        JOURNAL=/home/updater/.local/state/nixos-update/active/transaction.json
+
+        if su - updater -c 'exec env PATH=/home/updater/interrupt-bin:$PATH NIXOS_UPDATE_VM_INTERRUPT_PHASE=committed nixos-update --flake /home/updater/target --publish --all-hosts --push'; then
+            echo 'expected interruption after the local publication commit' >&2
+            exit 1
+        else
+            test "$?" -eq 137
+        fi
+
+        COMMIT=$(target_git rev-parse HEAD)
+        test "$COMMIT" != "$BASE_COMMIT"
+        test "$(target_git rev-parse HEAD^)" = "$BASE_COMMIT"
+        test "$(target_git diff-tree --no-commit-id --name-only -r HEAD)" = flake.lock
+        test "$(remote_tip)" = "$BASE_COMMIT"
+        grep -F '"phase": "committed"' "$JOURNAL"
+        grep -F '"publish": {' "$JOURNAL"
+        grep -F "\"commit\": \"$COMMIT\"" "$JOURNAL"
+
+        su - updater -c 'nixos-update --resume --flake /home/updater/target' > /tmp/resumed-publish
+        grep -F 'Clean revision build: verified vm (' /tmp/resumed-publish
+        grep -F 'Clean revision build: verified vm.peer (' /tmp/resumed-publish
+        grep -F "Validated $COMMIT and pushed to" /tmp/resumed-publish
+        if grep -Eq 'Candidate build:|Activation:' /tmp/resumed-publish; then
+            exit 1
+        fi
+
+        test "$(target_git rev-parse HEAD)" = "$COMMIT"
+        test "$(remote_tip)" = "$COMMIT"
+        test -z "$(target_git status --porcelain)"
+        test "$(readlink /run/current-system)" = "$SYSTEM_BEFORE"
+        test "$(readlink /nix/var/nix/profiles/system)" = "$PROFILE_BEFORE"
+        test "$(cat /etc/nixos-update-marker)" = "$MARKER_BEFORE"
+        test ! -e "$JOURNAL"
+    """)
+
+
 # Start the virtual machine.
 start_all()
 machine.wait_for_unit("multi-user.target")
@@ -131,17 +193,21 @@ with subtest("Prepare test environment"):
     setup_environment()
 
 # Execute the integration test scenarios.
-with subtest("Build only preserves the live system"):
+with subtest("Discovery and multi-host build-only preserve the live system"):
     test_build_only()
 
 with subtest("Recover from interruption after build"):
     test_recovery("built")
 
 with subtest("Publish a second upstream update"):
-    publish_second_update()
+    advance_input("resumed generation marker")
 
 with subtest("Recover from interruption after activation"):
     test_recovery("activated")
 
 with subtest("No pending updates"):
     test_no_changes()
+
+with subtest("Recover publication after its local commit"):
+    advance_input("publication marker")
+    test_publish_recovery()

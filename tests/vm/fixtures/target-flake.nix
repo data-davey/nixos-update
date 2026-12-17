@@ -12,7 +12,7 @@
     };
   };
 
-  outputs = { nixpkgs, test-input, cli, ... }:
+  outputs = { self, nixpkgs, test-input, cli, ... }:
     let
       system = "x86_64-linux";
 
@@ -36,5 +36,6 @@
           })
         ];
       };
+      nixosConfigurations."vm.peer" = self.nixosConfigurations.vm;
     };
 }

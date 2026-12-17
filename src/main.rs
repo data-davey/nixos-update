@@ -37,7 +37,10 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     };
-    let mutating = matches!(cli.mode(), cli::Mode::Update | cli::Mode::Resume);
+    let mutating = matches!(
+        cli.mode(),
+        cli::Mode::Update | cli::Mode::Publish | cli::Mode::Resume
+    );
     let _host_lock = if mutating {
         match repository_lock::RepositoryLock::acquire_host(&canonical_flake) {
             Ok(lock) => Some(lock),
@@ -68,7 +71,7 @@ fn run(cli: Cli) -> i32 {
     } else {
         None
     };
-    if cli.mode() == cli::Mode::Update {
+    if matches!(cli.mode(), cli::Mode::Update | cli::Mode::Publish) {
         let path = transaction_directory
             .as_ref()
             .expect("update has a transaction directory");
@@ -136,7 +139,7 @@ fn run(cli: Cli) -> i32 {
             }
         };
     }
-    let require_branch = cli.mode() == cli::Mode::Update;
+    let require_branch = matches!(cli.mode(), cli::Mode::Update | cli::Mode::Publish);
     let state = match git::preflight(&runner, &canonical_flake, require_branch, cli.pushes()) {
         Ok(state) => state,
         Err(error) => {
@@ -155,12 +158,14 @@ fn run(cli: Cli) -> i32 {
         eprintln!("Git changed during preflight");
         return 9;
     }
-    println!(
-        "Preflight passed for {:?}: {} (HEAD {})",
-        cli.mode(),
-        state.root.display(),
-        &state.head[..state.head.len().min(12)]
-    );
+    if cli.mode() != cli::Mode::ListHosts {
+        println!(
+            "Preflight passed for {:?}: {} (HEAD {})",
+            cli.mode(),
+            state.root.display(),
+            &state.head[..state.head.len().min(12)]
+        );
+    }
     let source = match nix::materialize(&runner, &state.root, &baseline.head) {
         Ok(source) => source,
         Err(error) => {
@@ -168,7 +173,37 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     };
-    let candidate = match nix::resolve(&runner, &source.path().join("source"), &cli.inputs) {
+    if cli.mode() == cli::Mode::ListHosts {
+        let hosts = match source.list_hosts(&runner) {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                eprintln!("host discovery failed: {error}");
+                return 3;
+            }
+        };
+        if let Err(error) = git::revalidate(
+            &runner,
+            &state.root,
+            &baseline,
+            &baseline.original_lock_hash,
+            false,
+        ) {
+            eprintln!("concurrency conflict after host discovery: {error}");
+            return 9;
+        }
+        if hosts.is_empty() {
+            eprintln!("No NixOS configurations");
+        }
+        for host in hosts {
+            if cli::valid_host_name(&host) {
+                println!("{host}");
+            } else {
+                println!("{host:?} (unsupported host name)");
+            }
+        }
+        return 0;
+    }
+    let candidate = match nix::resolve(&runner, source, &cli.inputs) {
         Ok(candidate) => candidate,
         Err(error) => {
             eprintln!("input resolution failed: {error}");
@@ -193,7 +228,10 @@ fn run(cli: Cli) -> i32 {
         println!("Inputs: no changes");
         return 0;
     }
-    if matches!(cli.mode(), cli::Mode::Update | cli::Mode::BuildOnly) {
+    if matches!(
+        cli.mode(),
+        cli::Mode::Update | cli::Mode::BuildOnly | cli::Mode::Publish
+    ) {
         if let Err(error) = nix::verify_build_capabilities(&runner) {
             eprintln!("preflight failed: {error}");
             return 3;
@@ -219,46 +257,31 @@ fn run(cli: Cli) -> i32 {
             );
             0
         }
-        cli::Mode::BuildOnly => {
-            let host = match selected_host(&cli, &runner) {
-                Ok(host) => host,
+        cli::Mode::BuildOnly | cli::Mode::Publish => {
+            let available = match candidate.list_hosts(&runner) {
+                Ok(hosts) => hosts,
+                Err(error) => {
+                    eprintln!("candidate host discovery failed: {error}");
+                    return 5;
+                }
+            };
+            let hosts = match select_build_hosts(&cli, &runner, &available) {
+                Ok(hosts) => hosts,
                 Err(error) => {
                     eprintln!("configuration error: {error}");
                     return 2;
                 }
             };
-            println!("Target configuration: {}#{host}", state.root.display());
-            let closure = match nix::build_candidate(
-                &runner,
-                &state.root,
-                &baseline.head,
-                &host,
-                &candidate.path,
-                None,
-            ) {
-                Ok(path) => path,
-                Err(error) => {
-                    eprintln!("build failed: {error}");
-                    return 5;
-                }
-            };
-            if !nix::is_system_closure(&closure) {
-                eprintln!("build failed: Nix returned a missing or invalid system closure");
-                return 5;
+            if cli.mode() == cli::Mode::BuildOnly {
+                return build_only(&hosts, &runner, &state, &baseline, &candidate);
             }
-            if let Err(error) = git::revalidate(
-                &runner,
-                &state.root,
-                &baseline,
-                &baseline.original_lock_hash,
-                false,
-            ) {
-                eprintln!("concurrency conflict after build: {error}");
-                return 9;
-            }
-            println!("Build: successful ({})", closure.display());
-            println!("Build-only: live lock, Git state, and system profiles were not changed.");
-            0
+            let directory = transaction_directory
+                .as_deref()
+                .expect("publish has transaction state");
+            let result = workflow::run_publish(
+                &runner, &cli, &state, &baseline, &candidate, hosts, directory,
+            );
+            report_mutation(result, directory, &canonical_flake)
         }
         cli::Mode::Update => {
             let host = match selected_host(&cli, &runner) {
@@ -269,7 +292,10 @@ fn run(cli: Cli) -> i32 {
                 }
             };
             println!("Target configuration: {}#{host}", state.root.display());
-            match workflow::run_update(
+            let directory = transaction_directory
+                .as_deref()
+                .expect("update has transaction state");
+            let result = workflow::run_update(
                 &runner,
                 &cli,
                 &state,
@@ -277,53 +303,128 @@ fn run(cli: Cli) -> i32 {
                 &candidate,
                 &host,
                 &workflow::SystemPaths::default(),
-                transaction_directory
-                    .as_deref()
-                    .expect("update mode has transaction directory"),
-            ) {
-                Ok(message) => {
-                    println!("Complete: {message}");
-                    0
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    let store = transaction::JournalStore::new(
-                        transaction_directory.as_ref().expect("update has state"),
-                    );
-                    if let Ok(journal) = store.load() {
-                        eprintln!(
-                            "{}",
-                            workflow::recovery_summary(
-                                &store,
-                                &journal,
-                                &workflow::SystemPaths::default()
-                            )
-                        );
-                        let phase = journal.recovery_from.unwrap_or(journal.phase);
-                        if matches!(
-                            phase,
-                            transaction::Phase::Built
-                                | transaction::Phase::LockInstalled
-                                | transaction::Phase::Activated
-                                | transaction::Phase::Committed
-                                | transaction::Phase::Pushed
-                        ) {
-                            let checkout = canonical_flake.to_string_lossy().replace('\'', "'\\''");
-                            eprintln!(
-                                "After resolving the reported condition, run nixos-update --resume --flake '{checkout}'."
-                            );
-                        }
-                    }
-                    error.exit_code()
-                }
-            }
+                directory,
+            );
+            report_mutation(result, directory, &canonical_flake)
         }
-        cli::Mode::Resume => unreachable!("resume is handled before normal preflight"),
+        cli::Mode::ListHosts | cli::Mode::Resume => unreachable!("mode already handled"),
     }
 }
 
+fn report_mutation(
+    result: Result<String, workflow::WorkflowError>,
+    directory: &std::path::Path,
+    checkout: &std::path::Path,
+) -> i32 {
+    match result {
+        Ok(message) => {
+            println!("Complete: {message}");
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            let store = transaction::JournalStore::new(directory);
+            if let Ok(journal) = store.load() {
+                eprintln!(
+                    "{}",
+                    workflow::recovery_summary(&store, &journal, &workflow::SystemPaths::default())
+                );
+                let phase = journal.recovery_from.unwrap_or(journal.phase);
+                if matches!(
+                    phase,
+                    transaction::Phase::Built
+                        | transaction::Phase::LockInstalled
+                        | transaction::Phase::Activated
+                        | transaction::Phase::Committed
+                        | transaction::Phase::RevisionValidated
+                        | transaction::Phase::Pushed
+                ) {
+                    let checkout = checkout.to_string_lossy().replace('\'', "'\\''");
+                    eprintln!(
+                        "After resolving the reported condition, run nixos-update --resume --flake '{checkout}'."
+                    );
+                }
+            }
+            error.exit_code()
+        }
+    }
+}
+
+fn build_only<R: CommandRunner>(
+    hosts: &[String],
+    runner: &R,
+    state: &git::GitState,
+    baseline: &git::SafetySnapshot,
+    candidate: &nix::Candidate,
+) -> i32 {
+    for (index, host) in hosts.iter().enumerate() {
+        println!("Target configuration: {}#{host}", state.root.display());
+        let root = candidate.build_root(index);
+        let result = nix::build_candidate(runner, candidate, host, &root).and_then(|closure| {
+            nix::verify_rooted_closure(runner, &closure, &root)?;
+            Ok(closure)
+        });
+        match result {
+            Ok(closure) => println!("Build: {host} successful ({})", closure.display()),
+            Err(error) => {
+                eprintln!("Build failed for {host}: {error}");
+                if index > 0 {
+                    eprintln!("Verified hosts: {}", hosts[..index].join(", "));
+                }
+                if index + 1 < hosts.len() {
+                    eprintln!("Unbuilt hosts: {}", hosts[index + 1..].join(", "));
+                }
+                return 5;
+            }
+        }
+    }
+    if let Err(error) = git::revalidate(
+        runner,
+        &state.root,
+        baseline,
+        &baseline.original_lock_hash,
+        false,
+    ) {
+        eprintln!("concurrency conflict after build: {error}");
+        return 9;
+    }
+    println!("Build-only: verified {}.", hosts.join(", "));
+    println!("Build-only: live lock, Git state, and system profiles were not changed.");
+    0
+}
+
+fn select_build_hosts<R: CommandRunner>(
+    cli: &Cli,
+    runner: &R,
+    available: &[String],
+) -> Result<Vec<String>, String> {
+    let mut hosts = if cli.all_hosts {
+        if available.is_empty() {
+            return Err("the candidate has no NixOS configurations".into());
+        }
+        available.to_vec()
+    } else if cli.hosts.is_empty() {
+        vec![selected_host(cli, runner)?]
+    } else {
+        cli.hosts.clone()
+    };
+    for host in &hosts {
+        if !cli::valid_host_name(host) {
+            return Err(format!("unsupported host name {host:?}"));
+        }
+        if available.binary_search(host).is_err() {
+            return Err(format!(
+                "unknown NixOS configuration {host:?} in the candidate"
+            ));
+        }
+    }
+    hosts.sort_unstable();
+    hosts.dedup();
+    Ok(hosts)
+}
+
 fn selected_host<R: CommandRunner>(cli: &Cli, runner: &R) -> Result<String, String> {
-    if let Some(host) = &cli.host {
+    if let Some(host) = cli.hosts.first() {
         return Ok(host.clone());
     }
     let output = runner

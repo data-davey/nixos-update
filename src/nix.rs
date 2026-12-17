@@ -8,14 +8,28 @@ use tempfile::TempDir;
 use thiserror::Error;
 
 use crate::{
+    cli::valid_host_name,
     command::{CommandRunner, CommandSpec},
+    git,
     lockfile::{LockGraph, LockfileError, NodeChange},
 };
 
 #[derive(Debug, Error)]
+pub enum DiscoveryError {
+    #[error(transparent)]
+    Source(#[from] io::Error),
+    #[error(transparent)]
+    Lockfile(#[from] LockfileError),
+    #[error("Nix could not evaluate nixosConfigurations ({status}): {stderr}")]
+    Eval { status: String, stderr: String },
+    #[error("Nix did not return a JSON list of configuration names")]
+    InvalidOutput,
+}
+
+#[derive(Debug, Error)]
 pub enum CandidateError {
-    #[error("cannot create private candidate directory: {0}")]
-    Temp(#[from] io::Error),
+    #[error("could not prepare the private candidate: {0}")]
+    Source(#[from] io::Error),
     #[error("Nix could not resolve flake inputs ({status}): {stderr}")]
     Update { status: String, stderr: String },
     #[error("Nix command could not be started: {0}")]
@@ -40,6 +54,10 @@ pub enum BuildError {
     UnsupportedCapability(&'static str),
     #[error("Nix did not return exactly one system store path")]
     InvalidOutput,
+    #[error("the Nix system closure is missing, unregistered, or has an invalid GC root")]
+    InvalidClosure,
+    #[error("private build source could not be verified: {0}")]
+    Source(io::Error),
 }
 
 impl BuildError {
@@ -54,29 +72,131 @@ impl BuildError {
 
 pub struct Candidate {
     pub changes: Vec<NodeChange>,
-    pub path: PathBuf,
+    lock: Vec<u8>,
+    source: PreparedSource,
+}
+
+impl Candidate {
+    pub fn lock(&self) -> &[u8] {
+        &self.lock
+    }
+
+    fn check_lock(&self) -> io::Result<()> {
+        if fs::read(self.source.path.join("flake.lock"))? != self.lock {
+            return Err(io::Error::other(
+                "physical flake.lock differs from the candidate",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn list_hosts<R: CommandRunner>(&self, runner: &R) -> Result<Vec<String>, DiscoveryError> {
+        self.source.verify(runner, true)?;
+        self.check_lock()?;
+        let hosts = eval_host_names(runner, &git_flake_ref(&self.source.path), &self.source.path)?;
+        self.check_lock()?;
+        Ok(hosts)
+    }
+
+    pub fn build_root(&self, index: usize) -> PathBuf {
+        self.source
+            .path
+            .with_file_name(format!("built-system-{index}"))
+    }
+}
+
+pub struct PreparedSource {
     _temp: TempDir,
+    path: PathBuf,
+    head: String,
+}
+
+impl PreparedSource {
+    fn verify<R: CommandRunner>(&self, runner: &R, allow_lock: bool) -> io::Result<()> {
+        git::verify_private_source(runner, &self.path, &self.head, allow_lock).map_err(|error| {
+            io::Error::other(format!(
+                "private checkout does not match recorded Git commit {}: {error}",
+                self.head
+            ))
+        })
+    }
+
+    pub fn list_hosts<R: CommandRunner>(&self, runner: &R) -> Result<Vec<String>, DiscoveryError> {
+        LockGraph::read(&self.path.join("flake.lock"))?.validate_snapshot_inputs()?;
+        eval_host_names(runner, &git_flake_ref(&self.path), &self.path)
+    }
+
+    pub fn list_revision_hosts<R: CommandRunner>(
+        &self,
+        runner: &R,
+    ) -> Result<Vec<String>, DiscoveryError> {
+        eval_host_names(runner, &self.revision_ref(), &self.path)
+    }
+
+    pub fn build_revision<R: CommandRunner>(
+        &self,
+        runner: &R,
+        host: &str,
+        gc_root: &Path,
+    ) -> Result<PathBuf, BuildError> {
+        let spec = build_spec(&self.revision_ref(), &self.path, host, gc_root)
+            .map_err(BuildError::InvalidHost)?;
+        parse_build_output(&execute_build(runner, &spec)?)
+    }
+
+    fn revision_ref(&self) -> String {
+        format!("{}?rev={}", git_flake_ref(&self.path), self.head)
+    }
+}
+
+const LOCKED_EVALUATION: [&str; 6] = [
+    "--no-update-lock-file",
+    "--no-write-lock-file",
+    "--no-accept-flake-config",
+    "--option",
+    "pure-eval",
+    "true",
+];
+
+fn eval_host_names<R: CommandRunner>(
+    runner: &R,
+    flake_ref: &str,
+    flake: &Path,
+) -> Result<Vec<String>, DiscoveryError> {
+    let spec = CommandSpec::new("nix")
+        .args(["eval", "--json", "--apply", "builtins.attrNames"])
+        .args(LOCKED_EVALUATION)
+        .args([format!("{flake_ref}#.nixosConfigurations")])
+        .cwd(flake);
+    let output = runner.run_streamed(&spec)?;
+    if output.code != Some(0) {
+        return Err(DiscoveryError::Eval {
+            status: output.termination(),
+            stderr: crate::command::redacted_diagnostics(&output.stderr),
+        });
+    }
+    let mut hosts: Vec<String> =
+        serde_json::from_slice(&output.stdout).map_err(|_| DiscoveryError::InvalidOutput)?;
+    hosts.sort_unstable();
+    hosts.dedup();
+    Ok(hosts)
 }
 
 pub fn resolve<R: CommandRunner>(
     runner: &R,
-    flake: &Path,
+    source: PreparedSource,
     input_names: &[String],
 ) -> Result<Candidate, CandidateError> {
-    let original = LockGraph::read(&flake.join("flake.lock"))?;
+    let flake = &source.path;
+    let physical_lock = flake.join("flake.lock");
+    let original = LockGraph::read(&physical_lock)?;
     original.validate_snapshot_inputs()?;
     for name in input_names {
         if !original.has_selector(name) {
             return Err(CandidateError::Selector(name.clone()));
         }
     }
-    let temp = tempfile::Builder::new().prefix("nixos-update-").tempdir()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
-    }
-    let candidate_path = temp.path().join("candidate.lock");
+    let candidate_path = flake.with_file_name("candidate.lock");
     let mut args: Vec<OsString> = vec![
         "flake".into(),
         "update".into(),
@@ -96,22 +216,33 @@ pub fn resolve<R: CommandRunner>(
             stderr: crate::command::redacted_diagnostics(&output.stderr),
         });
     }
-    let graph = LockGraph::read(&candidate_path)?;
+    let lock = fs::read(&candidate_path)?;
+    let graph = LockGraph::parse(&lock)?;
     graph.validate_snapshot_inputs()?;
     let changes = original.diff(&graph);
+    if !changes.is_empty() {
+        // Input resolution should write only the separate output lock. Check
+        // the baseline before replacing the lock in the source used for builds.
+        source.verify(runner, false)?;
+        fs::write(&physical_lock, &lock)?;
+    }
     Ok(Candidate {
         changes,
-        path: candidate_path,
-        _temp: temp,
+        lock,
+        source,
     })
 }
 
-pub fn materialize<R: CommandRunner>(runner: &R, flake: &Path, head: &str) -> io::Result<TempDir> {
+pub fn materialize<R: CommandRunner>(
+    runner: &R,
+    flake: &Path,
+    head: &str,
+) -> io::Result<PreparedSource> {
     let temp = tempfile::Builder::new()
         .prefix("nixos-update-source-")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir()?;
-    let source = temp.path().join("source");
+    let source = fs::canonicalize(temp.path())?.join("source");
     for spec in [
         CommandSpec::new("git")
             .args([
@@ -142,7 +273,13 @@ pub fn materialize<R: CommandRunner>(runner: &R, flake: &Path, head: &str) -> io
             ));
         }
     }
-    Ok(temp)
+    let prepared = PreparedSource {
+        _temp: temp,
+        path: source,
+        head: head.to_owned(),
+    };
+    prepared.verify(runner, false)?;
+    Ok(prepared)
 }
 
 pub fn verify_build_capabilities<R: CommandRunner>(runner: &R) -> Result<(), BuildError> {
@@ -163,73 +300,120 @@ pub fn verify_build_capabilities<R: CommandRunner>(runner: &R) -> Result<(), Bui
     Ok(())
 }
 
-pub fn build_spec(flake: &Path, host: &str, root: Option<&Path>) -> Result<CommandSpec, String> {
-    if host.is_empty()
-        || host.contains('#')
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
-    {
+pub fn materialize_revision<R: CommandRunner>(
+    runner: &R,
+    checkout: &Path,
+    commit: &str,
+    lock_hash: &str,
+) -> Result<PreparedSource, BuildError> {
+    if !crate::transaction::valid_commit_id(commit) {
+        return Err(BuildError::Source(io::Error::other(
+            "invalid clean commit ID",
+        )));
+    }
+    let source = materialize(runner, checkout, commit).map_err(BuildError::from_runner)?;
+    let lock = fs::read(source.path.join("flake.lock")).map_err(BuildError::Source)?;
+    if crate::transaction::hash(&lock) != lock_hash {
+        return Err(BuildError::Source(io::Error::other(
+            "clean revision flake.lock differs from the candidate",
+        )));
+    }
+    LockGraph::parse(&lock)
+        .and_then(|graph| graph.validate_snapshot_inputs())
+        .map_err(|error| BuildError::Source(io::Error::other(error)))?;
+    Ok(source)
+}
+
+fn build_spec(
+    flake_ref: &str,
+    flake: &Path,
+    host: &str,
+    root: &Path,
+) -> Result<CommandSpec, String> {
+    if !valid_host_name(host) {
         return Err(format!("{host:?}"));
     }
     let host_attr = serde_json::to_string(host).map_err(|e| e.to_string())?;
-    let installable = format!(
-        "{}#nixosConfigurations.{host_attr}.config.system.build.toplevel",
-        git_flake_ref(flake)
-    );
-    let spec = CommandSpec::new("nix")
-        .args([
-            "build",
-            "--print-out-paths",
-            "--no-update-lock-file",
-            "--no-write-lock-file",
-            "--no-accept-flake-config",
-            "--option",
-            "pure-eval",
-            "true",
-        ])
-        .cwd(flake);
-    let spec = if let Some(root) = root {
-        spec.args([std::ffi::OsStr::new("--out-link"), root.as_os_str()])
-    } else {
-        spec.args(["--no-link"])
-    };
-    Ok(spec.args([installable]))
+    let installable =
+        format!("{flake_ref}#.nixosConfigurations.{host_attr}.config.system.build.toplevel");
+    Ok(CommandSpec::new("nix")
+        .args(["build", "--print-out-paths"])
+        .args(LOCKED_EVALUATION)
+        .args([std::ffi::OsStr::new("--out-link"), root.as_os_str()])
+        .args([installable])
+        .cwd(flake))
 }
 
 pub fn build_candidate<R: CommandRunner>(
     runner: &R,
-    flake: &Path,
-    head: &str,
+    candidate: &Candidate,
     host: &str,
-    lockfile: &Path,
-    gc_root: Option<&Path>,
+    gc_root: &Path,
 ) -> Result<PathBuf, BuildError> {
-    let snapshot = materialize(runner, flake, head).map_err(BuildError::from_runner)?;
-    let source = snapshot.path().join("source");
-    let candidate = fs::read(lockfile).map_err(|e| BuildError::Spawn(e.to_string()))?;
-    let live = source.join("flake.lock");
-    fs::write(&live, &candidate).map_err(|e| BuildError::Spawn(e.to_string()))?;
-    let spec = build_spec(&source, host, gc_root).map_err(BuildError::InvalidHost)?;
-    let output = runner
-        .run_streamed(&spec)
-        .map_err(BuildError::from_runner)?;
+    candidate
+        .source
+        .verify(runner, true)
+        .map_err(BuildError::Source)?;
+    let source = &candidate.source.path;
+    candidate.check_lock().map_err(BuildError::Source)?;
+    let spec = build_spec(&git_flake_ref(source), source, host, gc_root)
+        .map_err(BuildError::InvalidHost)?;
+    let stdout = execute_build(runner, &spec)?;
+    candidate.check_lock().map_err(BuildError::Source)?;
+    parse_build_output(&stdout)
+}
+
+fn execute_build<R: CommandRunner>(runner: &R, spec: &CommandSpec) -> Result<Vec<u8>, BuildError> {
+    let output = runner.run_streamed(spec).map_err(BuildError::from_runner)?;
     if output.code != Some(0) {
         return Err(BuildError::Failed {
             status: output.termination(),
             stderr: crate::command::redacted_diagnostics(&output.stderr),
         });
     }
-    if fs::read(live).ok().as_deref() != Some(candidate.as_slice()) {
-        return Err(BuildError::InvalidOutput);
-    }
-    parse_build_output(&output.stdout)
+    Ok(output.stdout)
 }
 
-pub fn is_system_closure(path: &Path) -> bool {
+fn is_system_closure(path: &Path) -> bool {
     path.is_dir()
         && path.join("nixos-version").is_file()
         && path.join("bin/switch-to-configuration").is_file()
+}
+
+pub fn is_rooted_system_closure(closure: &Path, root: &Path) -> bool {
+    is_system_closure(closure)
+        && fs::symlink_metadata(root).is_ok_and(|meta| meta.is_symlink())
+        && fs::canonicalize(root).ok().as_deref() == Some(closure)
+}
+
+pub fn verify_rooted_closure<R: CommandRunner>(
+    runner: &R,
+    closure: &Path,
+    root: &Path,
+) -> Result<(), BuildError> {
+    if !is_rooted_system_closure(closure, root) {
+        return Err(BuildError::InvalidClosure);
+    }
+    verify_registered_closure(runner, closure, None)
+}
+
+pub fn verify_registered_closure<R: CommandRunner>(
+    runner: &R,
+    closure: &Path,
+    store: Option<&str>,
+) -> Result<(), BuildError> {
+    let mut spec = CommandSpec::new("nix").args(["path-info"]);
+    if let Some(store) = store {
+        spec = spec.args(["--store", store]);
+    }
+    let result = runner
+        .run(&spec.args([closure.as_os_str()]))
+        .map_err(BuildError::from_runner)?;
+    if result.code != Some(0) || parse_build_output(&result.stdout).ok().as_deref() != Some(closure)
+    {
+        return Err(BuildError::InvalidClosure);
+    }
+    Ok(())
 }
 
 fn git_flake_ref(path: &Path) -> String {
@@ -281,6 +465,9 @@ mod tests {
     }
     impl CommandRunner for Fake {
         fn run(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
+            if spec.program == "git" {
+                return crate::command::SystemRunner.run(spec);
+            }
             *self.seen.borrow_mut() = Some(spec.clone());
             let path = PathBuf::from(&spec.args[5]);
             fs::write(path, &self.candidate)?;
@@ -291,6 +478,25 @@ mod tests {
                 stderr: vec![],
             })
         }
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = crate::command::test_git_command()
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    pub(super) fn commit_fixture(root: &Path) -> String {
+        git(root, &["init", "-q", "-b", "main", "--template="]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.invalid"]);
+        git(root, &["add", "flake.nix", "flake.lock"]);
+        git(root, &["commit", "-qm", "initial"]);
+        git(root, &["rev-parse", "HEAD"])
     }
 
     #[test]
@@ -304,11 +510,21 @@ mod tests {
             seen: RefCell::new(None),
             candidate: new.into(),
         };
-        let result = resolve(&fake, dir.path(), &["nixpkgs".into()]).unwrap();
+        let head = commit_fixture(dir.path());
+        let source = materialize(&fake, dir.path(), &head).unwrap();
+        let result = resolve(&fake, source, &["nixpkgs".into()]).unwrap();
         assert_eq!(result.changes.len(), 1);
         assert_eq!(result.changes[0].summary(), "nixpkgs: oldrev00 -> newrev00");
         let spec = fake.seen.borrow();
         assert_eq!(spec.as_ref().unwrap().args.last().unwrap(), "nixpkgs");
+        assert_eq!(
+            spec.as_ref().unwrap().cwd.as_ref(),
+            Some(&result.source.path)
+        );
+        assert_eq!(
+            fs::read(result.source.path.join("flake.lock")).unwrap(),
+            new.as_bytes()
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join("flake.lock")).unwrap(),
             old
@@ -317,7 +533,9 @@ mod tests {
 
     #[test]
     fn build_spec_uses_materialized_source_and_suppresses_result_link() {
-        let spec = build_spec(Path::new("/tmp/a path"), "nixos", None).unwrap();
+        let root = Path::new("/tmp/private/root");
+        let flake = Path::new("/tmp/a path");
+        let spec = build_spec(&git_flake_ref(flake), flake, "db.prod", root).unwrap();
         let args: Vec<_> = spec
             .args
             .iter()
@@ -326,13 +544,16 @@ mod tests {
         assert!(!args.contains(&"--reference-lock-file".into()));
         assert!(args.contains(&"--no-update-lock-file".into()));
         assert!(args.contains(&"--no-write-lock-file".into()));
-        assert!(args.contains(&"--no-link".into()));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--out-link", "/tmp/private/root"])
+        );
         assert!(
             args.last()
                 .unwrap()
-                .contains("git+file:///tmp/a%20path#nixosConfigurations.\"nixos\"")
+                .contains("git+file:///tmp/a%20path#.nixosConfigurations.\"db.prod\"")
         );
-        assert!(build_spec(Path::new("/tmp"), "bad#host", None).is_err());
+        assert!(build_spec("git+file:///tmp", Path::new("/tmp"), "bad#host", root).is_err());
     }
 
     #[test]
@@ -361,24 +582,39 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let repo = fixture.path().join("source with spaces");
         fs::create_dir(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let result = SystemRunner
-                .run(
-                    &CommandSpec::new("git")
-                        .cwd(&repo)
-                        .args(args.iter().copied())
-                        .isolated_git(),
-                )
-                .unwrap();
-            assert_eq!(result.code, Some(0));
-            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        let system = format!("{}-linux", std::env::consts::ARCH);
+        let other_system = if system == "aarch64-linux" {
+            "x86_64-linux"
+        } else {
+            "aarch64-linux"
         };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "Test"]);
-        git(&["config", "user.email", "test@example.invalid"]);
         fs::write(
             repo.join("flake.nix"),
-            r#"{ outputs = { self }: {
+            r#"{ outputs = { self }:
+        let
+          system = "@system@";
+          fixture = target: builtins.derivation {
+            name = "selected-system";
+            system = target;
+            builder = "/bin/sh";
+            PATH = @fixturePath@;
+            provenance = self.rev or (self.dirtyRev or "unknown");
+            args = [ "-eu" "-c" ''
+              mkdir -p "$out/bin"
+              touch "$out/nixos-version" "$out/bin/switch-to-configuration"
+            '' ];
+          };
+        in {
+          nixosConfigurations = {
+            "db.prod".config.system.build.toplevel = fixture system;
+            broken = throw "an unselected host should never be evaluated";
+          } // (if (builtins.fromJSON (builtins.readFile ./flake.lock)).marker == "candidate"
+                then {
+                  added.config.system.build.toplevel = fixture system;
+                  foreign.config.system.build.toplevel = fixture "@otherSystem@";
+                } else {});
+          packages.${system}.nixosConfigurations."db.prod".config.system.build.toplevel =
+            builtins.toFile "shadow-system" "package";
           proof = rec {
             lock = (builtins.fromJSON (builtins.readFile ./flake.lock)).marker;
             dirtyRev = self.dirtyRev or null;
@@ -391,7 +627,13 @@ mod tests {
               inherit lock dirtyRev;
             }).drvPath;
           };
-        }; }"#,
+        }; }"#
+                .replace("@system@", &system)
+                .replace("@otherSystem@", other_system)
+                .replace(
+                    "@fixturePath@",
+                    &serde_json::to_string(&std::env::var("PATH").unwrap()).unwrap(),
+                ),
         )
         .unwrap();
         fs::write(
@@ -399,32 +641,61 @@ mod tests {
             r#"{"version":7,"root":"root","nodes":{"root":{}},"marker":"original"}"#,
         )
         .unwrap();
-        git(&["add", "flake.nix", "flake.lock"]);
-        git(&["commit", "-qm", "initial"]);
-        let head = git(&["rev-parse", "HEAD"]);
+        let head = commit_fixture(&repo);
         let snapshot = materialize(&SystemRunner, &repo, &head).unwrap();
+        struct LocalNix<'a> {
+            fixture: &'a Path,
+            system: &'a str,
+        }
+        impl CommandRunner for LocalNix<'_> {
+            fn run(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
+                if spec.program != "nix" {
+                    return SystemRunner.run(spec);
+                }
+                let store = format!(
+                    "local?store={0}/store&state={0}/state&log={0}/log",
+                    self.fixture.display()
+                );
+                let spec = spec
+                    .clone()
+                    .args(["--store", &store, "--offline", "--system", self.system])
+                    .args(["--option", "sandbox", "false"])
+                    .args(["--option", "build-users-group", ""])
+                    .args(["--option", "builders", ""])
+                    .args(["--option", "extra-platforms", ""])
+                    .args(["--extra-experimental-features", "nix-command flakes"])
+                    .env("XDG_CACHE_HOME", self.fixture.join("cache"));
+                SystemRunner.run(&spec)
+            }
+        }
+        let local_nix = LocalNix {
+            fixture: fixture.path(),
+            system: &system,
+        };
+        assert_eq!(
+            snapshot.list_hosts(&local_nix).unwrap(),
+            ["broken", "db.prod"]
+        );
         let candidate = r#"{"version":7,"root":"root","nodes":{"root":{}},"marker":"candidate"}"#;
-        let snapshot = snapshot.path().join("source");
-        fs::write(snapshot.join("flake.lock"), candidate).unwrap();
-        fs::write(repo.join("flake.lock"), candidate).unwrap();
+        let candidate = Candidate {
+            changes: vec![],
+            lock: candidate.as_bytes().to_vec(),
+            source: snapshot,
+        };
+        let snapshot = &candidate.source.path;
+        fs::write(snapshot.join("flake.lock"), candidate.lock()).unwrap();
+        assert_eq!(
+            candidate.list_hosts(&local_nix).unwrap(),
+            ["added", "broken", "db.prod", "foreign"]
+        );
+        fs::write(repo.join("flake.lock"), candidate.lock()).unwrap();
         let evaluate = |source: &Path| {
-            let store = format!("local?root={}", fixture.path().join("nix").display());
-            let result = SystemRunner
+            let result = local_nix
                 .run(
                     &CommandSpec::new("nix")
-                        .args([
-                            "--extra-experimental-features",
-                            "nix-command flakes",
-                            "--store",
-                            &store,
-                            "eval",
-                            "--offline",
-                            "--no-update-lock-file",
-                            "--no-write-lock-file",
-                            "--json",
-                        ])
-                        .args([format!("{}#proof", git_flake_ref(source))])
-                        .env("XDG_CACHE_HOME", fixture.path().join("cache")),
+                        .args(["eval", "--json"])
+                        .args(LOCKED_EVALUATION)
+                        .args([format!("{}#proof", git_flake_ref(source))]),
                 )
                 .unwrap();
             assert_eq!(
@@ -436,12 +707,46 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
         };
         let live = evaluate(&repo);
-        let isolated = evaluate(&snapshot);
+        let isolated = evaluate(snapshot);
         assert_eq!(live, isolated);
         assert_eq!(isolated["lock"], "candidate");
         assert!(isolated["dirtyRev"].is_string());
         assert!(isolated["rev"].is_null());
         assert!(isolated["drvPath"].as_str().unwrap().ends_with(".drv"));
+
+        let first_root = candidate.build_root(0);
+        let second_root = candidate.build_root(1);
+        let first = build_candidate(&local_nix, &candidate, "added", &first_root).unwrap();
+        let second = build_candidate(&local_nix, &candidate, "db.prod", &second_root).unwrap();
+        assert!(second.to_string_lossy().ends_with("-selected-system"));
+        assert_eq!(first, second);
+        assert!(is_rooted_system_closure(&first, &first_root));
+        assert!(is_rooted_system_closure(&second, &second_root));
+        verify_registered_closure(&local_nix, &first, None).unwrap();
+        assert!(matches!(
+            build_candidate(&local_nix, &candidate, "foreign", &candidate.build_root(2)),
+            Err(BuildError::Failed { .. })
+        ));
+        git(&repo, &["add", "flake.lock"]);
+        git(&repo, &["commit", "-qm", "publish fixture"]);
+        let commit = git(&repo, &["rev-parse", "HEAD"]);
+        let clean = materialize_revision(
+            &local_nix,
+            &repo,
+            &commit,
+            &crate::transaction::hash(candidate.lock()),
+        )
+        .unwrap();
+        assert_eq!(
+            clean.list_revision_hosts(&local_nix).unwrap(),
+            ["added", "broken", "db.prod", "foreign"]
+        );
+        let clean_root = candidate.build_root(3);
+        let clean_output = clean
+            .build_revision(&local_nix, "db.prod", &clean_root)
+            .unwrap();
+        verify_rooted_closure(&local_nix, &clean_output, &clean_root).unwrap();
+        assert_ne!(clean_output, second);
     }
     #[test]
     #[ignore = "requires real Nix and an isolated writable local store"]
@@ -494,5 +799,129 @@ mod tests {
         nix(&["store", "gc"]);
         let relative = Path::new(closure).strip_prefix("/").unwrap();
         assert!(!fixture.path().join("store").join(relative).exists());
+    }
+}
+
+#[cfg(test)]
+mod foreign_builder_test {
+    use super::*;
+    use crate::command::{CommandOutput, SystemRunner};
+
+    struct RemoteBuildRunner;
+
+    impl CommandRunner for RemoteBuildRunner {
+        fn run(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
+            if spec.program == "nix" && spec.args.first().is_some_and(|arg| arg == "build") {
+                return SystemRunner.run(&spec.clone().args(["--max-jobs", "0"]));
+            }
+            SystemRunner.run(spec)
+        }
+    }
+
+    fn nix_text(spec: CommandSpec) -> String {
+        let result = SystemRunner.run(&spec).unwrap();
+        assert_eq!(
+            result.code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    #[ignore = "requires a configured Nix builder for the foreign NixOS system"]
+    fn realizes_foreign_nixos_system_on_configured_builder() {
+        let system = std::env::var("NIXOS_UPDATE_TEST_FOREIGN_SYSTEM")
+            .expect("select x86_64-linux or aarch64-linux via NIXOS_UPDATE_TEST_FOREIGN_SYSTEM");
+        assert_ne!(system, format!("{}-linux", std::env::consts::ARCH));
+        let elf_machine = match system.as_str() {
+            "aarch64-linux" => [0xb7, 0],
+            "x86_64-linux" => [0x3e, 0],
+            _ => panic!("unsupported test target {system:?}"),
+        };
+        let nixpkgs = nix_text(
+            CommandSpec::new("nix")
+                .args([
+                    "eval",
+                    "--impure",
+                    "--raw",
+                    "--expr",
+                    "(builtins.getFlake (toString ./.)).inputs.nixpkgs.outPath",
+                ])
+                .cwd(env!("CARGO_MANIFEST_DIR")),
+        );
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("foreign-system");
+        fs::create_dir(&repo).unwrap();
+        // A per-run marker gives the system a new output path. Dependencies
+        // can come from substitutes while the system build needs a builder.
+        let marker = fixture.path().file_name().unwrap().to_str().unwrap();
+        fs::write(
+            repo.join("flake.nix"),
+            r#"{
+                inputs.nixpkgs.url = "path:@nixpkgs@";
+                outputs = { nixpkgs, ... }: {
+                    nixosConfigurations.foreign = nixpkgs.lib.nixosSystem {
+                        system = "@system@";
+                        modules = [{
+                            system.stateVersion = "24.11";
+                            boot.loader.grub.enable = false;
+                            fileSystems."/" = { device = "/dev/vda"; fsType = "ext4"; };
+                            environment.etc."nixos-update-foreign-fixture".text = "@marker@";
+                        }];
+                    };
+                };
+            }"#
+            .replace("@nixpkgs@", &nixpkgs)
+            .replace("@system@", &system)
+            .replace("@marker@", marker),
+        )
+        .unwrap();
+        nix_text(
+            CommandSpec::new("nix")
+                .args(["flake", "lock"])
+                .args([format!("path:{}", repo.display())])
+                .cwd(&repo),
+        );
+        let commit = super::tests::commit_fixture(&repo);
+        let lock = fs::read(repo.join("flake.lock")).unwrap();
+        let source = materialize_revision(
+            &SystemRunner,
+            &repo,
+            &commit,
+            &crate::transaction::hash(&lock),
+        )
+        .unwrap();
+        let derivation = nix_text(
+            CommandSpec::new("nix")
+                .args(["eval", "--raw"])
+                .args(LOCKED_EVALUATION)
+                .args([format!(
+                    "{}#.nixosConfigurations.foreign.config.system.build.toplevel.drvPath",
+                    source.revision_ref()
+                )])
+                .cwd(&source.path),
+        );
+        assert!(derivation.ends_with(".drv"), "{derivation}");
+        println!("Evaluated {system} system {derivation}");
+        let builders = nix_text(CommandSpec::new("nix").args(["config", "show", "builders"]));
+        assert!(
+            !builders.is_empty(),
+            "Nix has no configured remote builders"
+        );
+        let root = fixture.path().join("built-system");
+        let closure = source
+            .build_revision(&RemoteBuildRunner, "foreign", &root)
+            .unwrap();
+        verify_rooted_closure(&SystemRunner, &closure, &root).unwrap();
+        assert_eq!(
+            fs::read_to_string(closure.join("etc/nixos-update-foreign-fixture")).unwrap(),
+            marker
+        );
+        let elf = fs::read(closure.join("sw/bin/bash")).unwrap();
+        assert_eq!(elf.get(..4), Some(b"\x7fELF".as_slice()));
+        assert_eq!(elf.get(18..20), Some(elf_machine.as_slice()));
+        println!("Verified {system} closure {}", closure.display());
     }
 }

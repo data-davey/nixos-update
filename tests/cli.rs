@@ -1,9 +1,12 @@
 use std::{
     ffi::OsString,
     fs,
-    os::unix::{
-        fs::{PermissionsExt, chown},
-        process::CommandExt,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{PermissionsExt, chown},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -321,6 +324,341 @@ exit 99
     assert!(signal_sent && ready.exists() && cancelled.exists());
     assert_eq!(status.code(), Some(4));
     assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
+}
+
+#[test]
+fn discovers_committed_hosts_and_builds_one_frozen_candidate() {
+    if rerun_unprivileged("discovers_committed_hosts_and_builds_one_frozen_candidate") {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let repo = root.join("checkout with spaces");
+    let state = root.join("state");
+    let closure = root.join("fixture-system");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir_all(closure.join("bin")).unwrap();
+    fs::write(closure.join("nixos-version"), "fixture").unwrap();
+    fs::write(closure.join("bin/switch-to-configuration"), "").unwrap();
+    let commands = FixtureCommands::new(&root);
+    commands.initialize_checkout(&repo);
+    let nix = commands.bin.join("nix");
+    fs::write(
+        &nix,
+        r#"#!/bin/sh
+set -eu
+stage=$1
+shift
+case "$stage" in
+    flake)
+        test "$1" = update
+        pwd -P > "$FIXTURE/source"
+        printf 'update\n' >> "$FIXTURE/calls"
+        if [ "$SCENARIO" = unchanged ]; then
+            cp flake.lock "$5"
+        else
+            cat > "$5" <<'LOCK'
+{"version":7,"root":"root","nodes":{"root":{"inputs":{"deps":"deps"}},"deps":{"locked":{"rev":"123456789abc"}}}}
+LOCK
+            sha256sum "$5" | cut -d ' ' -f1 > "$FIXTURE/digest"
+        fi
+        ;;
+    eval|build)
+        if [ "$*" = '--no-accept-flake-config --help' ]; then
+            printf '%s\n' '--out-link --print-out-paths --no-update-lock-file --no-write-lock-file'
+            exit 0
+        fi
+        case "$*" in
+            *'--no-update-lock-file --no-write-lock-file --no-accept-flake-config --option pure-eval true'*) ;;
+            *) exit 91 ;;
+        esac
+        if [ "$stage" = eval ] && ! grep -q 123456789abc flake.lock; then
+            printf 'list\n' >> "$FIXTURE/calls"
+            printf '["web","base"]\n'
+            exit 0
+        fi
+        test "$(pwd -P)" = "$(cat "$FIXTURE/source")"
+        test "$(sha256sum flake.lock | cut -d ' ' -f1)" = "$(cat "$FIXTURE/digest")"
+        if [ "$stage" = eval ]; then
+            case "$*" in *'--json --apply builtins.attrNames '*'.nixosConfigurations') ;; *) exit 91 ;; esac
+            printf 'discover\n' >> "$FIXTURE/calls"
+            case "$SCENARIO" in
+                empty) printf '[]\n' ;;
+                unsupported) printf '["ok","bad#host"]\n' ;;
+                available) printf '["web","db.prod"]\n' ;;
+                *) printf '["web","db.prod","missing-builder"]\n' ;;
+            esac
+        else
+            while [ "$1" != --out-link ]; do shift; done
+            root=$2
+            target=$3
+            case "$target" in
+                *'#.nixosConfigurations."db.prod".config.system.build.toplevel') host=db.prod ;;
+                *'#.nixosConfigurations."web".config.system.build.toplevel') host=web ;;
+                *'#.nixosConfigurations."missing-builder".config.system.build.toplevel') host=missing-builder ;;
+                *) exit 91 ;;
+            esac
+            printf 'build %s\n' "$host" >> "$FIXTURE/calls"
+            printf '%s\n' "$root" >> "$FIXTURE/roots"
+            test "$host" != missing-builder
+            if [ "$host" = web ]; then test -L "$(head -n 1 "$FIXTURE/roots")"; fi
+            ln -s "$FIXTURE/fixture-system" "$root"
+            printf '%s\n' "$FIXTURE/fixture-system"
+        fi
+        ;;
+    path-info)
+        test "$1" = "$FIXTURE/fixture-system"
+        printf 'verify\n' >> "$FIXTURE/calls"
+        test "$SCENARIO" != unregistered
+        printf '%s\n' "$1"
+        ;;
+    *) exit 91 ;;
+esac
+"#,
+    ).unwrap();
+    fs::set_permissions(&nix, fs::Permissions::from_mode(0o700)).unwrap();
+    let index = fs::read(repo.join(".git/index")).unwrap();
+    let refs = commands.git(&repo, &["show-ref"]);
+    let profiles = ["/run/current-system", "/nix/var/nix/profiles/system"];
+    let raw_profiles = profiles.map(|path| fs::read_link(path).ok());
+    let cli = |args: &[&str], scenario: &str| {
+        fs::write(root.join("calls"), "").unwrap();
+        fs::write(root.join("roots"), "").unwrap();
+        let output = commands
+            .updater()
+            .env("XDG_STATE_HOME", &state)
+            .env("FIXTURE", &root)
+            .env("SCENARIO", scenario)
+            .arg("--flake")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+        assert_eq!(commands.git(&repo, &["show-ref"]), refs);
+        assert!(!repo.join("result").exists());
+        assert!(!state.join("nixos-update/active").exists());
+        assert_eq!(profiles.map(|path| fs::read_link(path).ok()), raw_profiles);
+        for root_path in fs::read_to_string(root.join("roots")).unwrap().lines() {
+            assert!(fs::symlink_metadata(root_path).is_err(), "{root_path}");
+        }
+        (output, fs::read_to_string(root.join("calls")).unwrap())
+    };
+    let (listed, calls) = cli(&["--list-hosts"], "normal");
+    assert!(listed.status.success(), "{listed:?}");
+    assert_eq!(listed.stdout, b"base\nweb\n");
+    assert_eq!(calls, "list\n");
+
+    let (built, calls) = cli(
+        &[
+            "--build-only",
+            "--host",
+            "web",
+            "--host",
+            "db.prod",
+            "--host",
+            "web",
+        ],
+        "normal",
+    );
+    assert!(built.status.success(), "{built:?}");
+    assert_eq!(
+        calls,
+        "update\ndiscover\nbuild db.prod\nverify\nbuild web\nverify\n"
+    );
+    assert!(String::from_utf8_lossy(&built.stdout).contains("Build-only: verified db.prod, web."));
+    let (all, all_calls) = cli(&["--build-only", "--all-hosts"], "available");
+    assert!(all.status.success(), "{all:?}");
+    assert_eq!(all_calls, calls);
+
+    let (failed, calls) = cli(&["--build-only", "--all-hosts"], "normal");
+    assert_eq!(failed.status.code(), Some(5), "{failed:?}");
+    assert_eq!(
+        calls,
+        "update\ndiscover\nbuild db.prod\nverify\nbuild missing-builder\n"
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("Build failed for missing-builder"));
+    assert!(stderr.contains("Verified hosts: db.prod"));
+    assert!(stderr.contains("Unbuilt hosts: web"));
+    for (args, scenario) in [
+        (
+            &["--build-only", "--host", "web", "--host", "base"][..],
+            "normal",
+        ),
+        (&["--build-only", "--all-hosts"], "empty"),
+        (&["--build-only", "--all-hosts"], "unsupported"),
+    ] {
+        let (rejected, calls) = cli(args, scenario);
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert_eq!(calls, "update\ndiscover\n");
+    }
+    let (unregistered, calls) = cli(&["--build-only", "--host", "db.prod"], "unregistered");
+    assert_eq!(unregistered.status.code(), Some(5), "{unregistered:?}");
+    assert_eq!(calls, "update\ndiscover\nbuild db.prod\nverify\n");
+    let (unchanged, calls) = cli(&["--build-only", "--all-hosts"], "unchanged");
+    assert!(unchanged.status.success(), "{unchanged:?}");
+    assert_eq!(calls, "update\n");
+    let stdout = String::from_utf8_lossy(&unchanged.stdout);
+    assert!(stdout.contains("Inputs: no changes"));
+    assert!(!stdout.contains("Build-only: verified"));
+}
+
+#[test]
+fn publish_commits_locally_without_an_upstream_or_activation() {
+    if rerun_unprivileged("publish_commits_locally_without_an_upstream_or_activation") {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let repo = root.join("checkout");
+    let state = root.join("state");
+    let system = root.join("fixture-system");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir_all(system.join("bin")).unwrap();
+    fs::write(system.join("nixos-version"), "fixture").unwrap();
+    fs::write(system.join("bin/switch-to-configuration"), "fixture").unwrap();
+    let commands = FixtureCommands::new(&root);
+    commands.initialize_checkout(&repo);
+    let base = commands.git(&repo, &["rev-parse", "HEAD"]);
+    let live_lock = fs::File::open(repo.join("flake.lock")).unwrap();
+    let attributes = unsafe { libc::flistxattr(live_lock.as_raw_fd(), std::ptr::null_mut(), 0) };
+    let xattrs_unavailable =
+        attributes < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP);
+    let profile_paths = ["/run/current-system", "/nix/var/nix/profiles/system"];
+    let profiles = profile_paths.map(|path| fs::read_link(path).ok());
+    let nix = commands.bin.join("nix");
+    fs::write(&nix, r#"#!/bin/sh
+set -eu
+case "$1" in
+    flake)
+        printf '%s\n' '{"version":7,"root":"root","nodes":{"root":{"inputs":{"deps":"deps"}},"deps":{"locked":{"rev":"123456789abc"}}}}' > "$6"
+        ;;
+    eval) printf '["db.prod"]\n' ;;
+    build)
+        if [ "${2:-}" = --no-accept-flake-config ]; then
+            printf '%s\n' '--out-link --print-out-paths --no-update-lock-file --no-write-lock-file'
+            exit 0
+        fi
+        while [ "$1" != --out-link ]; do shift; done
+        case "$2" in
+            *publish-candidate-0) test "$(git -C "$REPO" rev-parse HEAD)" = "$BASE" ;;
+            *publish-revision-0)
+                commit=$(git -C "$REPO" rev-parse HEAD)
+                test "$commit" != "$BASE"
+                test -z "$(git status --porcelain)"
+                case "$3" in *"?rev=$commit"'#.nixosConfigurations."db.prod".config.system.build.toplevel') ;; *) exit 91 ;; esac
+                ;;
+            *) exit 91 ;;
+        esac
+        ln -s "$CLOSURE" "$2"
+        printf '%s\n' "$CLOSURE"
+        ;;
+    path-info) test "$2" = "$CLOSURE"; printf '%s\n' "$2" ;;
+    *) exit 91 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&nix, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = commands
+        .updater()
+        .env("XDG_STATE_HOME", &state)
+        .env("REPO", &repo)
+        .env("BASE", String::from_utf8_lossy(&base).trim())
+        .env("CLOSURE", &system)
+        .args(["--publish", "--host", "db.prod", "--flake"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    // Some package builders cannot inspect xattrs on the test filesystem.
+    // In that environment exercise the real CLI's refusal before any live
+    // mutation. The VM runs publication on a filesystem that supports it.
+    if xattrs_unavailable {
+        assert_eq!(result.status.code(), Some(3), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("could not inspect flake.lock extended attributes"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
+        assert_eq!(commands.git(&repo, &["rev-parse", "HEAD"]), base);
+        assert_eq!(profile_paths.map(|path| fs::read_link(path).ok()), profiles);
+        assert!(!state.join("nixos-update/active").exists());
+        return;
+    }
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("committed locally"));
+    assert_eq!(commands.git(&repo, &["rev-parse", "HEAD^"]), base);
+    assert_eq!(
+        commands.git(
+            &repo,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
+        ),
+        b"flake.lock\n"
+    );
+    assert!(commands.git(&repo, &["status", "--porcelain"]).is_empty());
+    assert!(commands.git(&repo, &["remote"]).is_empty());
+    assert_eq!(profile_paths.map(|path| fs::read_link(path).ok()), profiles);
+    assert!(!state.join("nixos-update/active").exists());
+}
+
+#[test]
+fn converted_private_checkout_is_rejected_before_nix_runs() {
+    if rerun_unprivileged("converted_private_checkout_is_rejected_before_nix_runs") {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("checkout");
+    fs::create_dir(&repo).unwrap();
+    let commands = FixtureCommands::new(fixture.path());
+    commands.initialize_checkout(&repo);
+    fs::write(repo.join("marker"), b"line\n").unwrap();
+    commands.git(&repo, &["add", "marker"]);
+    commands.git(&repo, &["commit", "-qm", "add marker"]);
+    fs::create_dir(commands.home.join("git")).unwrap();
+    let attributes = commands.home.join("git/attributes");
+    fs::write(&attributes, "marker text eol=crlf\n").unwrap();
+    assert!(commands.git(&repo, &["status", "--porcelain"]).is_empty());
+
+    // Exercise the same Git checkout behavior without involving the updater.
+    let probe = fixture.path().join("probe");
+    commands.git(
+        &repo,
+        &["clone", "-q", "--no-local", ".", probe.to_str().unwrap()],
+    );
+    assert_eq!(fs::read(probe.join("marker")).unwrap(), b"line\r\n");
+
+    let nix = commands.bin.join("nix");
+    fs::write(&nix, "#!/bin/sh\nexit 91\n").unwrap();
+    fs::set_permissions(&nix, fs::Permissions::from_mode(0o700)).unwrap();
+    let check = || {
+        commands
+            .updater()
+            .env("XDG_STATE_HOME", fixture.path().join("state"))
+            .arg("--flake")
+            .arg(&repo)
+            .arg("--check")
+            .output()
+            .unwrap()
+    };
+    let refused = check();
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("private checkout does not match recorded Git commit"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(repo.join("marker")).unwrap(), b"line\n");
+
+    fs::remove_file(attributes).unwrap();
+    fs::write(
+        &nix,
+        "#!/bin/sh\ntest \"$1 $2\" = 'flake update' || exit 91\ncp flake.lock \"$6\"\n",
+    )
+    .unwrap();
+    let accepted = check();
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(String::from_utf8_lossy(&accepted.stdout).contains("Inputs: no changes"));
 }
 
 #[test]

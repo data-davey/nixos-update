@@ -22,6 +22,8 @@ pub enum Phase {
     Activated,
     CommitStarted,
     Committed,
+    RevisionValidationStarted,
+    RevisionValidated,
     PushStarted,
     Pushed,
     RestoreStarted,
@@ -76,6 +78,37 @@ pub struct LockExchange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    ActivateLocal,
+    Publish(PublishEvidence),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishEvidence {
+    pub hosts: Vec<String>,
+    pub all_hosts: bool,
+    pub candidate_closures: Vec<PathBuf>,
+    pub revision: Option<RevisionEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionEvidence {
+    pub commit: String,
+    pub closures: Vec<PathBuf>,
+}
+
+impl PublishEvidence {
+    pub fn root_name(index: usize, revision: bool) -> String {
+        if revision {
+            format!("publish-revision-{index}")
+        } else {
+            format!("publish-candidate-{index}")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Journal {
     pub schema_version: u32,
     pub transaction_id: String,
@@ -102,6 +135,17 @@ pub struct Journal {
     #[serde(default)]
     pub recovery_from: Option<Phase>,
     pub commit: Option<String>,
+    pub operation: Option<Operation>,
+    pub push_receipt: Option<String>,
+}
+
+impl Journal {
+    pub fn publish(&self) -> Option<&PublishEvidence> {
+        match &self.operation {
+            Some(Operation::Publish(evidence)) => Some(evidence),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +160,7 @@ pub struct JournalStart {
     pub repository_id: Option<FileIdentity>,
     pub original_lock_id: Option<FileIdentity>,
     pub flags: RequestedFlags,
+    pub operation: Operation,
 }
 
 #[derive(Debug, Error)]
@@ -189,7 +234,7 @@ impl JournalStore {
             .unwrap_or_default()
             .as_nanos();
         let journal = Journal {
-            schema_version: 3,
+            schema_version: 4,
             transaction_id: format!("{}-{now}", std::process::id()),
             repository: start.repository,
             original_head: start.original_head,
@@ -212,6 +257,8 @@ impl JournalStore {
             phase: Phase::Prepared,
             recovery_from: None,
             commit: None,
+            operation: Some(start.operation),
+            push_receipt: None,
         };
         pending.save(&journal)?;
         checkpoint(Boundary::PublishRename).map_err(|source| self.io_error(source))?;
@@ -237,10 +284,19 @@ impl JournalStore {
             serde_json::from_slice(&bytes).map_err(|e| JournalError::Corrupt(e.to_string()))?;
         // Version 2 bound pushes to a local directory inode. Preserve that
         // contract by leaving pending legacy pushes for manual recovery.
-        if journal.schema_version == 2 && journal.flags.no_push {
-            journal.schema_version = 3;
+        if (journal.schema_version == 3 || journal.schema_version == 2 && journal.flags.no_push)
+            && journal.operation.is_none()
+            && journal.push_receipt.is_none()
+        {
+            journal.schema_version = 4;
+            journal.operation = Some(Operation::ActivateLocal);
+            if journal.phase == Phase::Pushed {
+                // The old workflow records Pushed only after Git exits zero.
+                // A legacy Completed record alone cannot establish this edge.
+                journal.push_receipt.clone_from(&journal.commit);
+            }
         }
-        if journal.schema_version != 3 {
+        if journal.schema_version != 4 {
             return Err(JournalError::Corrupt(format!(
                 "unsupported schema version {} for this transaction; preserve and reconcile the journal manually",
                 journal.schema_version
@@ -259,16 +315,6 @@ impl JournalStore {
             }
         }
         validate_evidence(&journal)?;
-        if !journal
-            .transaction_id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'-')
-            || journal.transaction_id.is_empty()
-        {
-            return Err(JournalError::Corrupt(
-                "invalid transaction identifier".into(),
-            ));
-        }
         sync_dir(&self.directory).map_err(|source| self.io_error(source))?;
         sync_dir(self.directory.parent().expect("active slot has a parent"))
             .map_err(|source| self.io_error(source))?;
@@ -276,18 +322,24 @@ impl JournalStore {
     }
 
     pub fn transition(&self, journal: &mut Journal, next: Phase) -> Result<(), JournalError> {
-        if !allowed(journal.phase, next) {
+        if !allowed(journal, next) {
             return Err(JournalError::InvalidTransition {
                 from: journal.phase,
                 to: next,
             });
         }
         let old = journal.phase;
+        let recovery_from = journal.recovery_from;
         if next == Phase::RecoveryRequired {
             journal.recovery_from = Some(old);
         }
         journal.phase = next;
-        self.save(journal)
+        if let Err(error) = self.save(journal) {
+            journal.phase = old;
+            journal.recovery_from = recovery_from;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn resume_phase(&self, journal: &mut Journal) -> Result<Phase, JournalError> {
@@ -301,7 +353,11 @@ impl JournalStore {
         })?;
         journal.phase = previous;
         journal.recovery_from = None;
-        self.save(journal)?;
+        if let Err(error) = self.save(journal) {
+            journal.phase = Phase::RecoveryRequired;
+            journal.recovery_from = Some(previous);
+            return Err(error);
+        }
         Ok(previous)
     }
 
@@ -320,6 +376,7 @@ impl JournalStore {
     }
 
     pub fn remove_completed(&self, journal: &Journal) -> Result<(), JournalError> {
+        validate_evidence(journal)?;
         if !matches!(journal.phase, Phase::Completed | Phase::Aborted) {
             return Err(JournalError::InvalidTransition {
                 from: journal.phase,
@@ -335,12 +392,25 @@ impl JournalStore {
             .and_then(|()| sync_dir(parent))
             .map_err(|source| self.io_error(source))?;
         checkpoint(Boundary::RetireCleanup).map_err(|source| self.io_error(source))?;
-        let root = retired.join("built-system");
-        match fs::remove_file(root) {
-            Ok(()) => sync_dir(&retired).map_err(|source| self.io_error(source)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(self.io_error(error)),
+        let roots = match journal.publish() {
+            Some(evidence) => (0..evidence.hosts.len())
+                .flat_map(|index| {
+                    [
+                        PublishEvidence::root_name(index, false),
+                        PublishEvidence::root_name(index, true),
+                    ]
+                })
+                .collect(),
+            None => vec!["built-system".to_owned()],
+        };
+        for name in roots {
+            match fs::remove_file(retired.join(name)) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(self.io_error(error)),
+            }
         }
+        sync_dir(&retired).map_err(|source| self.io_error(source))
     }
 
     fn io_error(&self, source: io::Error) -> JournalError {
@@ -352,74 +422,206 @@ impl JournalStore {
 }
 
 fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
+    use Phase::*;
+    let invalid = || JournalError::Corrupt("phase evidence is incomplete or inconsistent".into());
     let phase = journal.recovery_from.unwrap_or(journal.phase);
-    let after_activation = matches!(
-        phase,
-        Phase::Activated
-            | Phase::CommitStarted
-            | Phase::Committed
-            | Phase::PushStarted
-            | Phase::Pushed
-            | Phase::Completed
-    );
-    let verified_switch = journal.switch_exit == Some(0)
-        && journal.built_closure.as_ref().is_some_and(|closure| {
-            journal.activated_system.as_ref().is_some_and(|system| {
-                system.current_closure.as_ref() == Some(closure)
-                    && system.profile_closure.as_ref() == Some(closure)
-                    && system.boot_id.is_some()
-                    && system.boot_id == journal.original_system.boot_id
-                    && system.current_system.is_some()
-                    && system.system_profile.is_some()
-            })
-        });
-    let requires_commit = matches!(phase, Phase::Committed | Phase::PushStarted | Phase::Pushed)
-        || (phase == Phase::Completed && !journal.flags.no_commit);
-    let invalid_recovery = (journal.phase == Phase::RecoveryRequired)
-        != journal.recovery_from.is_some()
-        || journal.recovery_from.is_some_and(|phase| {
-            matches!(
-                phase,
-                Phase::RecoveryRequired | Phase::Completed | Phase::Aborted
-            )
-        });
-    if invalid_recovery
-        || journal.flags.no_push != journal.upstream.is_none()
-        || (matches!(phase, Phase::PushStarted | Phase::Pushed) && journal.flags.no_push)
-        || (after_activation && !verified_switch)
-        || (requires_commit && journal.commit.is_none())
+    let flags = &journal.flags;
+    let publish = journal.publish();
+    if journal.schema_version != 4
+        || journal.operation.is_none()
+        || (journal.phase == RecoveryRequired) != journal.recovery_from.is_some()
+        || journal
+            .recovery_from
+            .is_some_and(|phase| matches!(phase, RecoveryRequired | Completed | Aborted))
+        || !journal.repository.is_absolute()
+        || !journal.branch.as_deref().is_some_and(valid_ref_name)
+        || !valid_commit_id(&journal.original_head)
+        || !journal.original_index.as_deref().is_some_and(valid_digest)
+        || journal.repository_id.is_none()
+        || journal.original_lock_id.is_none()
+        || !valid_digest(&journal.original_lock_hash)
+        || !valid_digest(&journal.candidate_lock_hash)
+        || journal.original_lock_hash == journal.candidate_lock_hash
+        || journal.transaction_id.is_empty()
+        || !journal
+            .transaction_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        || flags.build_only
+        || flags.no_commit && (!flags.no_push || publish.is_some())
+        || flags.no_push != journal.upstream.is_none()
+        || journal.upstream.as_ref().is_some_and(|upstream| {
+            !valid_ref_name(&upstream.remote)
+                || upstream.remote == "."
+                || !valid_ref_name(&upstream.branch)
+                || !valid_digest(&upstream.push_url_hash)
+        })
+        || matches!(phase, PushStarted | Pushed) && flags.no_push
     {
-        return Err(JournalError::Corrupt(
-            "phase evidence is incomplete or inconsistent".into(),
-        ));
+        return Err(invalid());
+    }
+
+    let installed = matches!(
+        phase,
+        LockInstallStarted
+            | LockInstalled
+            | ActivationStarted
+            | Activated
+            | CommitStarted
+            | Committed
+            | RevisionValidationStarted
+            | RevisionValidated
+            | PushStarted
+            | Pushed
+            | Completed
+    );
+    let built = phase == Built || installed;
+    let switched = matches!(
+        phase,
+        Activated | CommitStarted | Committed | PushStarted | Pushed | Completed
+    );
+    let committed = matches!(
+        phase,
+        Committed | RevisionValidationStarted | RevisionValidated | PushStarted | Pushed
+    ) || phase == Completed && !flags.no_commit;
+    let pushed = phase == Pushed || phase == Completed && !flags.no_push;
+    if (flags.no_commit && matches!(phase, CommitStarted | Committed))
+        || committed != journal.commit.is_some()
+        || journal
+            .commit
+            .as_deref()
+            .is_some_and(|id| !valid_commit_id(id) || id == journal.original_head)
+        || pushed != journal.push_receipt.is_some()
+        || pushed && journal.push_receipt != journal.commit
+        || installed
+            && !journal.exchange.as_ref().is_some_and(|exchange| {
+                journal.original_lock_id.as_ref() == Some(&exchange.original)
+                    && exchange.original.device == exchange.candidate.device
+                    && exchange.original.inode != exchange.candidate.inode
+                    && exchange.original.uid == exchange.candidate.uid
+                    && exchange.original.gid == exchange.candidate.gid
+                    && exchange.original.mode == exchange.candidate.mode
+            })
+        || !installed && phase != RestoreStarted && journal.exchange.is_some()
+    {
+        return Err(invalid());
+    }
+
+    if let Some(publish) = publish {
+        let validated = matches!(phase, RevisionValidated | PushStarted | Pushed | Completed);
+        if matches!(phase, ActivationStarted | Activated | RestoreStarted)
+            || !journal.host.is_empty()
+            || journal.original_system != SystemSnapshot::default()
+            || journal.activated_system.is_some()
+            || journal.failed_system.is_some()
+            || journal.switch_exit.is_some()
+            || journal.built_closure.is_some()
+            || publish.hosts.is_empty()
+            || !publish
+                .hosts
+                .iter()
+                .all(|host| crate::cli::valid_host_name(host))
+            || !publish.hosts.windows(2).all(|pair| pair[0] < pair[1])
+            || built && !valid_closures(&publish.candidate_closures, publish.hosts.len())
+            || !built
+                && !publish.candidate_closures.is_empty()
+                && !(phase == Aborted
+                    && valid_closures(&publish.candidate_closures, publish.hosts.len()))
+            || validated != publish.revision.is_some()
+            || publish.revision.as_ref().is_some_and(|revision| {
+                Some(&revision.commit) != journal.commit.as_ref()
+                    || !valid_closures(&revision.closures, publish.hosts.len())
+            })
+        {
+            return Err(invalid());
+        }
+    } else if matches!(phase, RevisionValidationStarted | RevisionValidated)
+        || !crate::cli::valid_host_name(&journal.host)
+        || !valid_system(&journal.original_system)
+        || built
+            && !journal
+                .built_closure
+                .as_ref()
+                .is_some_and(|path| path.is_absolute())
+        || !built && phase != Aborted && journal.built_closure.is_some()
+        || switched
+            && !(journal.switch_exit == Some(0)
+                && journal.activated_system.as_ref().is_some_and(|system| {
+                    valid_system(system)
+                        && system.boot_id == journal.original_system.boot_id
+                        && system.current_closure == journal.built_closure
+                }))
+        || !switched && journal.activated_system.is_some()
+        || phase != ActivationStarted && journal.failed_system.is_some()
+        || !switched && phase != ActivationStarted && journal.switch_exit.is_some()
+    {
+        return Err(invalid());
     }
     Ok(())
 }
 
-fn allowed(from: Phase, to: Phase) -> bool {
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn valid_commit_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_ref_name(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('-') && !value.chars().any(char::is_control)
+}
+
+fn valid_system(system: &SystemSnapshot) -> bool {
+    system
+        .current_system
+        .as_deref()
+        .is_some_and(|link| !link.is_empty())
+        && system
+            .system_profile
+            .as_deref()
+            .is_some_and(|link| !link.is_empty())
+        && system
+            .boot_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        && system
+            .current_closure
+            .as_ref()
+            .is_some_and(|path| path.is_absolute())
+        && system.current_closure == system.profile_closure
+}
+
+fn valid_closures(closures: &[PathBuf], count: usize) -> bool {
+    closures.len() == count && closures.iter().all(|path| path.is_absolute())
+}
+
+fn allowed(journal: &Journal, to: Phase) -> bool {
     use Phase::*;
-    if to == RecoveryRequired {
-        return !matches!(from, Completed | Aborted | RecoveryRequired);
+    let from = journal.phase;
+    let publish = journal.publish().is_some();
+    match (from, to) {
+        (Completed | Aborted | RecoveryRequired, _) => false,
+        (_, RecoveryRequired) => true,
+        (Prepared, BuildStarted | Aborted)
+        | (BuildStarted, Built | Aborted)
+        | (Built, Aborted | LockInstallStarted)
+        | (LockInstallStarted, LockInstalled)
+        | (CommitStarted, Committed)
+        | (PushStarted, Pushed)
+        | (Pushed, Completed) => true,
+        (LockInstalled, ActivationStarted) | (ActivationStarted, Activated) => !publish,
+        (Activated, Completed) => !publish && journal.flags.no_commit,
+        (Activated, CommitStarted) => !publish && !journal.flags.no_commit,
+        (LockInstalled, CommitStarted)
+        | (Committed, RevisionValidationStarted)
+        | (RevisionValidationStarted, RevisionValidated) => publish,
+        (Committed, Completed) => !publish && journal.flags.no_push,
+        (Committed, PushStarted) => !publish && !journal.flags.no_push,
+        (RevisionValidated, Completed) => publish && journal.flags.no_push,
+        (RevisionValidated, PushStarted) => publish && !journal.flags.no_push,
+        _ => false,
     }
-    matches!(
-        (from, to),
-        (Prepared, BuildStarted)
-            | (Prepared, Aborted)
-            | (BuildStarted, Aborted)
-            | (BuildStarted, Built)
-            | (Built, Aborted)
-            | (Built, LockInstallStarted)
-            | (LockInstallStarted, LockInstalled)
-            | (LockInstalled, ActivationStarted)
-            | (ActivationStarted, Activated)
-            | (Activated, CommitStarted)
-            | (Activated, Completed)
-            | (CommitStarted, Committed)
-            | (Committed, PushStarted)
-            | (Committed, Completed)
-            | (PushStarted, Pushed)
-            | (Pushed, Completed)
-    )
 }
 
 pub fn hash(bytes: &[u8]) -> String {
@@ -563,24 +765,7 @@ mod tests {
     fn journal_is_durable_restricted_and_round_trips_transition_state() {
         let dir = tempfile::tempdir().unwrap();
         let store = JournalStore::new(dir.path().join("active"));
-        let mut journal = store
-            .create(
-                JournalStart {
-                    repository: PathBuf::from("/tmp/repo"),
-                    original_head: "deadbeef".into(),
-                    host: "host".into(),
-                    branch: Some("main".into()),
-                    upstream: None,
-                    original_system: SystemSnapshot::default(),
-                    original_index: None,
-                    repository_id: None,
-                    original_lock_id: None,
-                    flags: flags(),
-                },
-                b"old-lock",
-                b"new-lock",
-            )
-            .unwrap();
+        let mut journal = store.create(start(), b"old-lock", b"new-lock").unwrap();
         assert_eq!(store.load().unwrap(), journal);
         store.transition(&mut journal, Phase::BuildStarted).unwrap();
         assert_eq!(store.load().unwrap().phase, Phase::BuildStarted);
@@ -604,6 +789,7 @@ mod tests {
                 0o600
             );
         }
+        journal.built_closure = Some("/store/system".into());
         store.transition(&mut journal, Phase::Built).unwrap();
         store.transition(&mut journal, Phase::Aborted).unwrap();
         store.remove_completed(&journal).unwrap();
@@ -614,24 +800,7 @@ mod tests {
     fn refuses_unsafe_transitions_and_corrupt_backups() {
         let dir = tempfile::tempdir().unwrap();
         let store = JournalStore::new(dir.path().join("active"));
-        let mut journal = store
-            .create(
-                JournalStart {
-                    repository: PathBuf::from("/tmp/repo"),
-                    original_head: "head".into(),
-                    host: "host".into(),
-                    branch: None,
-                    upstream: None,
-                    original_system: SystemSnapshot::default(),
-                    original_index: None,
-                    repository_id: None,
-                    original_lock_id: None,
-                    flags: flags(),
-                },
-                b"old",
-                b"new",
-            )
-            .unwrap();
+        let mut journal = store.create(start(), b"old", b"new").unwrap();
         assert!(matches!(
             store.transition(&mut journal, Phase::Activated),
             Err(JournalError::InvalidTransition { .. })
@@ -639,17 +808,38 @@ mod tests {
         fs::write(store.candidate_lock_path(), b"tampered").unwrap();
         assert!(matches!(store.load(), Err(JournalError::Corrupt(_))));
     }
+    fn identity(inode: u64) -> FileIdentity {
+        FileIdentity {
+            device: 1,
+            inode,
+            uid: 1000,
+            gid: 1000,
+            mode: 0o100644,
+        }
+    }
+
+    fn system() -> SystemSnapshot {
+        SystemSnapshot {
+            current_system: Some("/store/system".into()),
+            system_profile: Some("system-1-link".into()),
+            current_closure: Some("/store/system".into()),
+            profile_closure: Some("/store/system".into()),
+            boot_id: Some("fixture-boot".into()),
+        }
+    }
+
     fn start() -> JournalStart {
         JournalStart {
             repository: "/fixture".into(),
-            original_head: "original".into(),
+            original_head: "a".repeat(40),
             host: "fixture".into(),
             branch: Some("main".into()),
             upstream: None,
-            original_system: SystemSnapshot::default(),
-            original_index: None,
-            repository_id: None,
-            original_lock_id: None,
+            original_system: system(),
+            original_index: Some(hash(b"index")),
+            repository_id: Some(identity(1)),
+            original_lock_id: Some(identity(2)),
+            operation: Operation::ActivateLocal,
             flags: flags(),
         }
     }
@@ -661,6 +851,8 @@ mod tests {
         let journal = store.create(start(), b"old", b"new").unwrap();
         let mut legacy = serde_json::to_value(journal).unwrap();
         legacy.as_object_mut().unwrap().remove("push_target");
+        legacy.as_object_mut().unwrap().remove("operation");
+        legacy.as_object_mut().unwrap().remove("push_receipt");
         legacy["upstream"] = "team/main".into();
         legacy["schema_version"] = 2.into();
         legacy["push_retryable"] = true.into();
@@ -755,6 +947,11 @@ mod tests {
         let store = JournalStore::new(dir.path().join("active"));
         let mut journal = store.create(start(), b"original", b"candidate").unwrap();
         journal.phase = Phase::ActivationStarted;
+        journal.built_closure = Some("/store/system".into());
+        journal.exchange = Some(LockExchange {
+            original: identity(2),
+            candidate: identity(3),
+        });
         store.save(&journal).unwrap();
         journal.switch_exit = Some(0);
         assert!(matches!(
@@ -762,6 +959,131 @@ mod tests {
             Err(JournalError::Corrupt(_))
         ));
         assert_eq!(store.load().unwrap().phase, Phase::ActivationStarted);
+    }
+
+    #[test]
+    fn push_enabled_completion_requires_a_matching_push_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().join("active"));
+        let mut start = start();
+        start.flags.no_push = false;
+        start.upstream = Some(crate::git::Upstream {
+            remote: "origin".into(),
+            branch: "main".into(),
+            push_url_hash: hash(b"receiver"),
+        });
+        let mut journal = store.create(start, b"original", b"candidate").unwrap();
+        store.transition(&mut journal, Phase::BuildStarted).unwrap();
+        assert!(matches!(
+            store.transition(&mut journal, Phase::Built),
+            Err(JournalError::Corrupt(_))
+        ));
+        journal.built_closure = Some("/store/system".into());
+        journal.exchange = Some(LockExchange {
+            original: identity(2),
+            candidate: identity(3),
+        });
+        journal.phase = Phase::Committed;
+        journal.commit = Some("c".repeat(40));
+        journal.switch_exit = Some(0);
+        journal.activated_system = Some(system());
+        store.save(&journal).unwrap();
+        assert!(matches!(
+            store.transition(&mut journal, Phase::Completed),
+            Err(JournalError::InvalidTransition { .. })
+        ));
+
+        let mut incomplete = journal.clone();
+        incomplete.phase = Phase::Completed;
+        for receipt in [None, Some("d".repeat(40))] {
+            incomplete.push_receipt = receipt;
+            fs::write(
+                &store.journal_path,
+                serde_json::to_vec(&incomplete).unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(store.load(), Err(JournalError::Corrupt(_))));
+            assert!(matches!(
+                store.remove_completed(&incomplete),
+                Err(JournalError::Corrupt(_))
+            ));
+            assert!(store.exists());
+        }
+        incomplete.schema_version = 3;
+        incomplete.operation = None;
+        incomplete.push_receipt = None;
+        fs::write(
+            &store.journal_path,
+            serde_json::to_vec(&incomplete).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(store.load(), Err(JournalError::Corrupt(_))));
+
+        store.transition(&mut journal, Phase::PushStarted).unwrap();
+        journal.push_receipt.clone_from(&journal.commit);
+        store.transition(&mut journal, Phase::Pushed).unwrap();
+        store.transition(&mut journal, Phase::Completed).unwrap();
+        assert_eq!(store.load().unwrap(), journal);
+    }
+
+    #[test]
+    fn publish_cannot_be_loaded_as_activation_or_finish_before_revision_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().join("active"));
+        let mut start = start();
+        start.host.clear();
+        start.original_system = SystemSnapshot::default();
+        start.operation = Operation::Publish(PublishEvidence {
+            hosts: vec!["web".into()],
+            all_hosts: false,
+            candidate_closures: vec![],
+            revision: None,
+        });
+        let mut journal = store.create(start, b"original", b"candidate").unwrap();
+        journal.phase = Phase::LockInstalled;
+        journal.exchange = Some(LockExchange {
+            original: identity(2),
+            candidate: identity(3),
+        });
+        let Some(Operation::Publish(evidence)) = &mut journal.operation else {
+            unreachable!()
+        };
+        evidence.candidate_closures.push("/store/candidate".into());
+        store.save(&journal).unwrap();
+        assert!(matches!(
+            store.transition(&mut journal, Phase::ActivationStarted),
+            Err(JournalError::InvalidTransition { .. })
+        ));
+        store
+            .transition(&mut journal, Phase::CommitStarted)
+            .unwrap();
+        journal.commit = Some("c".repeat(40));
+        store.transition(&mut journal, Phase::Committed).unwrap();
+        assert!(matches!(
+            store.transition(&mut journal, Phase::Completed),
+            Err(JournalError::InvalidTransition { .. })
+        ));
+        let mut incomplete = journal.clone();
+        incomplete.operation = None;
+        fs::write(
+            &store.journal_path,
+            serde_json::to_vec(&incomplete).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(store.load(), Err(JournalError::Corrupt(_))));
+        incomplete.operation.clone_from(&journal.operation);
+        incomplete.repository_id = None;
+        assert!(matches!(
+            store.save(&incomplete),
+            Err(JournalError::Corrupt(_))
+        ));
+        store
+            .transition(&mut journal, Phase::RevisionValidationStarted)
+            .unwrap();
+        assert!(matches!(
+            store.transition(&mut journal, Phase::RevisionValidated),
+            Err(JournalError::Corrupt(_))
+        ));
     }
     #[test]
     #[ignore = "subprocess entry point for the journal interruption test"]
