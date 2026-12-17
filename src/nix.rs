@@ -490,7 +490,7 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
-    fn commit_fixture(root: &Path) -> String {
+    pub(super) fn commit_fixture(root: &Path) -> String {
         git(root, &["init", "-q", "-b", "main", "--template="]);
         git(root, &["config", "user.name", "Test"]);
         git(root, &["config", "user.email", "test@example.invalid"]);
@@ -799,5 +799,129 @@ mod tests {
         nix(&["store", "gc"]);
         let relative = Path::new(closure).strip_prefix("/").unwrap();
         assert!(!fixture.path().join("store").join(relative).exists());
+    }
+}
+
+#[cfg(test)]
+mod foreign_builder_test {
+    use super::*;
+    use crate::command::{CommandOutput, SystemRunner};
+
+    struct RemoteBuildRunner;
+
+    impl CommandRunner for RemoteBuildRunner {
+        fn run(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
+            if spec.program == "nix" && spec.args.first().is_some_and(|arg| arg == "build") {
+                return SystemRunner.run(&spec.clone().args(["--max-jobs", "0"]));
+            }
+            SystemRunner.run(spec)
+        }
+    }
+
+    fn nix_text(spec: CommandSpec) -> String {
+        let result = SystemRunner.run(&spec).unwrap();
+        assert_eq!(
+            result.code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    #[ignore = "requires a configured Nix builder for the foreign NixOS system"]
+    fn realizes_foreign_nixos_system_on_configured_builder() {
+        let system = std::env::var("NIXOS_UPDATE_TEST_FOREIGN_SYSTEM")
+            .expect("select x86_64-linux or aarch64-linux via NIXOS_UPDATE_TEST_FOREIGN_SYSTEM");
+        assert_ne!(system, format!("{}-linux", std::env::consts::ARCH));
+        let elf_machine = match system.as_str() {
+            "aarch64-linux" => [0xb7, 0],
+            "x86_64-linux" => [0x3e, 0],
+            _ => panic!("unsupported test target {system:?}"),
+        };
+        let nixpkgs = nix_text(
+            CommandSpec::new("nix")
+                .args([
+                    "eval",
+                    "--impure",
+                    "--raw",
+                    "--expr",
+                    "(builtins.getFlake (toString ./.)).inputs.nixpkgs.outPath",
+                ])
+                .cwd(env!("CARGO_MANIFEST_DIR")),
+        );
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("foreign-system");
+        fs::create_dir(&repo).unwrap();
+        // A per-run marker gives the system a new output path. Dependencies
+        // can come from substitutes while the system build needs a builder.
+        let marker = fixture.path().file_name().unwrap().to_str().unwrap();
+        fs::write(
+            repo.join("flake.nix"),
+            r#"{
+                inputs.nixpkgs.url = "path:@nixpkgs@";
+                outputs = { nixpkgs, ... }: {
+                    nixosConfigurations.foreign = nixpkgs.lib.nixosSystem {
+                        system = "@system@";
+                        modules = [{
+                            system.stateVersion = "24.11";
+                            boot.loader.grub.enable = false;
+                            fileSystems."/" = { device = "/dev/vda"; fsType = "ext4"; };
+                            environment.etc."nixos-update-foreign-fixture".text = "@marker@";
+                        }];
+                    };
+                };
+            }"#
+            .replace("@nixpkgs@", &nixpkgs)
+            .replace("@system@", &system)
+            .replace("@marker@", marker),
+        )
+        .unwrap();
+        nix_text(
+            CommandSpec::new("nix")
+                .args(["flake", "lock"])
+                .args([format!("path:{}", repo.display())])
+                .cwd(&repo),
+        );
+        let commit = super::tests::commit_fixture(&repo);
+        let lock = fs::read(repo.join("flake.lock")).unwrap();
+        let source = materialize_revision(
+            &SystemRunner,
+            &repo,
+            &commit,
+            &crate::transaction::hash(&lock),
+        )
+        .unwrap();
+        let derivation = nix_text(
+            CommandSpec::new("nix")
+                .args(["eval", "--raw"])
+                .args(LOCKED_EVALUATION)
+                .args([format!(
+                    "{}#.nixosConfigurations.foreign.config.system.build.toplevel.drvPath",
+                    source.revision_ref()
+                )])
+                .cwd(&source.path),
+        );
+        assert!(derivation.ends_with(".drv"), "{derivation}");
+        println!("Evaluated {system} system {derivation}");
+        let builders = nix_text(CommandSpec::new("nix").args(["config", "show", "builders"]));
+        assert!(
+            !builders.is_empty(),
+            "Nix has no configured remote builders"
+        );
+        let root = fixture.path().join("built-system");
+        let closure = source
+            .build_revision(&RemoteBuildRunner, "foreign", &root)
+            .unwrap();
+        verify_rooted_closure(&SystemRunner, &closure, &root).unwrap();
+        assert_eq!(
+            fs::read_to_string(closure.join("etc/nixos-update-foreign-fixture")).unwrap(),
+            marker
+        );
+        let elf = fs::read(closure.join("sw/bin/bash")).unwrap();
+        assert_eq!(elf.get(..4), Some(b"\x7fELF".as_slice()));
+        assert_eq!(elf.get(18..20), Some(elf_machine.as_slice()));
+        println!("Verified {system} closure {}", closure.display());
     }
 }

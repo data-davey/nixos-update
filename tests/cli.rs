@@ -1,9 +1,12 @@
 use std::{
     ffi::OsString,
     fs,
-    os::unix::{
-        fs::{PermissionsExt, chown},
-        process::CommandExt,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{PermissionsExt, chown},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -519,6 +522,10 @@ fn publish_commits_locally_without_an_upstream_or_activation() {
     let commands = FixtureCommands::new(&root);
     commands.initialize_checkout(&repo);
     let base = commands.git(&repo, &["rev-parse", "HEAD"]);
+    let live_lock = fs::File::open(repo.join("flake.lock")).unwrap();
+    let attributes = unsafe { libc::flistxattr(live_lock.as_raw_fd(), std::ptr::null_mut(), 0) };
+    let xattrs_unavailable =
+        attributes < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP);
     let profile_paths = ["/run/current-system", "/nix/var/nix/profiles/system"];
     let profiles = profile_paths.map(|path| fs::read_link(path).ok());
     let nix = commands.bin.join("nix");
@@ -563,6 +570,22 @@ esac
         .arg(&repo)
         .output()
         .unwrap();
+    // Some package builders cannot inspect xattrs on the test filesystem.
+    // In that environment exercise the real CLI's refusal before any live
+    // mutation. The VM runs publication on a filesystem that supports it.
+    if xattrs_unavailable {
+        assert_eq!(result.status.code(), Some(3), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("could not inspect flake.lock extended attributes"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
+        assert_eq!(commands.git(&repo, &["rev-parse", "HEAD"]), base);
+        assert_eq!(profile_paths.map(|path| fs::read_link(path).ok()), profiles);
+        assert!(!state.join("nixos-update/active").exists());
+        return;
+    }
     assert!(result.status.success(), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stdout).contains("committed locally"));
     assert_eq!(commands.git(&repo, &["rev-parse", "HEAD^"]), base);

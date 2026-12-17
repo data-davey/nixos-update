@@ -303,13 +303,13 @@ and commit the modified lock before running another update.
 
 ### Safeguards and failure handling
 
-The updater checks checkout permissions, system identity, rebuild support,
-and rename exchange in private state before starting the system build or
-creating the journal. It snapshots the committed source and builds with the
-candidate lock in that snapshot. Before replacing the live lock, it keeps the
-built closure alive with a Nix GC root and records the original and candidate
-locks. A build failure leaves the live lock in place. Once installation
-starts, the exchange can leave the old lock under `displaced.lock` in the journal.
+Before activation or publication, the updater checks checkout permissions
+and rename exchange support in private state. Local activation also checks
+system identity and the installed rebuild executable. The updater builds
+from a private snapshot containing the candidate lock. Before replacing the
+live lock, it roots the built closures and records the original and candidate
+locks. A build failure leaves the live lock in place. Installation retains
+the original lock under `displaced.lock` in the journal.
 
 Activation verification requires a successful switch exit, the same boot,
 and both `/run/current-system` and `/nix/var/nix/profiles/system` pointing

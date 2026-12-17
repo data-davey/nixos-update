@@ -88,6 +88,7 @@ struct Transaction<'a, R> {
     store: &'a JournalStore,
     state: &'a GitState,
     paths: Option<&'a SystemPaths>,
+    lock_inspector: LockInspector,
     journal: Journal,
 }
 
@@ -110,6 +111,7 @@ pub fn run_update<R: CommandRunner>(
         candidate,
         host,
         Some(system_paths),
+        system_paths.lock_inspector,
         Operation::ActivateLocal,
         transaction_directory,
     )
@@ -124,6 +126,29 @@ pub fn run_publish<R: CommandRunner>(
     hosts: Vec<String>,
     transaction_directory: &Path,
 ) -> Result<String, WorkflowError> {
+    run_publish_with_inspector(
+        runner,
+        cli,
+        state,
+        baseline,
+        candidate,
+        hosts,
+        transaction_directory,
+        LockInspector::Native,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_publish_with_inspector<R: CommandRunner>(
+    runner: &R,
+    cli: &Cli,
+    state: &GitState,
+    baseline: &SafetySnapshot,
+    candidate: &Candidate,
+    hosts: Vec<String>,
+    transaction_directory: &Path,
+    lock_inspector: LockInspector,
+) -> Result<String, WorkflowError> {
     run_transaction(
         runner,
         cli,
@@ -132,6 +157,7 @@ pub fn run_publish<R: CommandRunner>(
         candidate,
         "",
         None,
+        lock_inspector,
         Operation::Publish(PublishEvidence {
             hosts,
             all_hosts: cli.all_hosts,
@@ -151,6 +177,7 @@ fn run_transaction<R: CommandRunner>(
     candidate: &Candidate,
     host: &str,
     system_paths: Option<&SystemPaths>,
+    lock_inspector: LockInspector,
     operation: Operation,
     transaction_directory: &Path,
 ) -> Result<String, WorkflowError> {
@@ -167,8 +194,7 @@ fn run_transaction<R: CommandRunner>(
         false,
     )?;
     let live = git_state.root.join("flake.lock");
-    let (live_file, original_lock) = system_paths
-        .map_or(LockInspector::Native, |paths| paths.lock_inspector)
+    let (live_file, original_lock) = lock_inspector
         .open(&live)
         .map_err(WorkflowError::Preflight)?;
     let lock_metadata = live_file.metadata().map_err(WorkflowError::Preflight)?;
@@ -224,6 +250,7 @@ fn run_transaction<R: CommandRunner>(
         store: &store,
         state: git_state,
         paths: system_paths,
+        lock_inspector,
         journal,
     };
     tx.transition(Phase::BuildStarted)?;
@@ -347,6 +374,7 @@ pub fn resume<R: CommandRunner>(
         store,
         state,
         paths: (!publish).then_some(paths),
+        lock_inspector: paths.lock_inspector,
         journal,
     };
     match phase {
@@ -423,11 +451,6 @@ impl<R: CommandRunner> Transaction<'_, R> {
             .ok_or_else(|| self.manual("activation requires a local update transaction"))
     }
 
-    fn lock_inspector(&self) -> LockInspector {
-        self.paths
-            .map_or(LockInspector::Native, |paths| paths.lock_inspector)
-    }
-
     fn transition(&mut self, phase: Phase) -> Result<(), WorkflowError> {
         self.store.transition(&mut self.journal, phase)?;
         Ok(())
@@ -465,7 +488,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_repository_identity()?;
         if !installed {
             let (file, bytes) = self
-                .lock_inspector()
+                .lock_inspector
                 .open(&self.state.root.join("flake.lock"))?;
             if hash(&bytes) != self.journal.original_lock_hash
                 || self.journal.original_lock_id.as_ref()
@@ -510,7 +533,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
             .as_ref()
             .ok_or_else(|| self.manual("missing candidate installation evidence"))?;
         let (file, bytes) = self
-            .lock_inspector()
+            .lock_inspector
             .open(&self.state.root.join("flake.lock"))?;
         if FileIdentity::from(&file.metadata()?) != exchange.candidate
             || hash(&bytes) != self.journal.candidate_lock_hash
@@ -630,7 +653,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         }
         let live = self.state.root.join("flake.lock");
         let staged = self.store.directory().join("displaced.lock");
-        let (original, bytes) = self.lock_inspector().open(&live)?;
+        let (original, bytes) = self.lock_inspector.open(&live)?;
         let metadata = original.metadata()?;
         if hash(&bytes) != self.journal.original_lock_hash {
             return Err(self.manual("live lock changed before staging"));
@@ -651,7 +674,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 file
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let (file, bytes) = self.lock_inspector().open(&staged).map_err(|_| {
+                let (file, bytes) = self.lock_inspector.open(&staged).map_err(|_| {
                     self.manual(
                         "a previously staged lock is unsafe; preserve it for manual inspection",
                     )
@@ -676,7 +699,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_original(false)?;
         self.check_system(false)?;
         preserve_exchange(
-            self.lock_inspector(),
+            self.lock_inspector,
             &live,
             &staged,
             &exchange,
@@ -697,7 +720,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
             })?;
         let live = self.state.root.join("flake.lock");
         let staged = self.store.directory().join("displaced.lock");
-        let paths = ExchangePaths::open(self.lock_inspector(), &live, &staged)?;
+        let paths = ExchangePaths::open(self.lock_inspector, &live, &staged)?;
         paths.verify(exchange, &self.journal.original_lock_hash, &self.journal.candidate_lock_hash)
             .map_err(|_| self.manual("lock write was interrupted; preserve and compare the live lock and both retained names"))?;
         self.check_original(true)?;
@@ -1659,7 +1682,7 @@ mod tests {
             let store = JournalStore::new(state_dir.path().join("active"));
             crate::transaction::fail_next_write_of(failed);
             let hosts = vec!["db.prod".into(), "web".into()];
-            let error = run_publish(
+            let error = run_publish_with_inspector(
                 &fake,
                 &cli,
                 &state,
@@ -1667,6 +1690,7 @@ mod tests {
                 &candidate,
                 hosts,
                 store.directory(),
+                LockInspector::Fixture,
             )
             .unwrap_err();
             assert!(
@@ -1747,6 +1771,170 @@ mod tests {
     }
 
     #[test]
+    fn publish_preserves_commit_when_upstream_moves_or_rejects() {
+        for rejects_push in [false, true] {
+            let (
+                _repo,
+                state_dir,
+                _system,
+                _,
+                initial,
+                baseline,
+                candidate,
+                fake,
+                paths,
+                _,
+                _,
+                original,
+            ) = setup(false);
+            let remote = tempfile::tempdir().unwrap();
+            let endpoint = remote.path().to_str().unwrap();
+            let state = configure_publish_upstream(&initial, remote.path());
+            let cli = Cli::try_parse_from(["nixos-update", "--publish", "--all-hosts", "--push"])
+                .unwrap();
+            let store = JournalStore::new(state_dir.path().join("active"));
+
+            // Stop immediately before push dispatch, with revision validation durable.
+            crate::transaction::fail_next_write_of(Phase::PushStarted);
+            let error = run_publish_with_inspector(
+                &fake,
+                &cli,
+                &state,
+                &baseline,
+                &candidate,
+                vec!["db.prod".into(), "web".into()],
+                store.directory(),
+                LockInspector::Fixture,
+            )
+            .unwrap_err();
+            assert!(matches!(error, WorkflowError::Journal(_)), "{error}");
+            let validated = store.load().unwrap();
+            assert_eq!(validated.phase, Phase::RevisionValidated);
+            let commit = validated.commit.as_deref().unwrap();
+            assert_eq!(
+                validated
+                    .publish()
+                    .unwrap()
+                    .revision
+                    .as_ref()
+                    .unwrap()
+                    .commit,
+                commit
+            );
+
+            let receive_hook = remote.path().join("hooks/pre-receive");
+            let expected_tip = if rejects_push {
+                fs::write(&receive_hook, "#!/bin/sh\nexit 1\n").unwrap();
+                fs::set_permissions(&receive_hook, fs::Permissions::from_mode(0o700)).unwrap();
+                state.head.clone()
+            } else {
+                // Send a competing fast-forward without moving the publisher's HEAD.
+                let base_tree = format!("{}^{{tree}}", state.head);
+                let competitor = git::git_text(
+                    &SystemRunner,
+                    &state.root,
+                    [
+                        "commit-tree",
+                        &base_tree,
+                        "-p",
+                        &state.head,
+                        "-m",
+                        "competing update",
+                    ],
+                )
+                .unwrap();
+                let refspec = format!("{competitor}:refs/heads/main");
+                git::git_text(&SystemRunner, &state.root, ["push", endpoint, &refspec]).unwrap();
+                competitor
+            };
+
+            let resume_state =
+                git::preflight_resume(&SystemRunner, &state.root, &validated).unwrap();
+            let error = resume(&fake, &store, &resume_state, &paths).unwrap_err();
+            let retained = store.load().unwrap();
+            assert_eq!(retained.publish(), validated.publish());
+            assert_eq!(retained.commit.as_deref(), Some(commit));
+            assert!(retained.push_receipt.is_none());
+            if rejects_push {
+                assert_eq!(error.exit_code(), 8, "{error}");
+                assert!(error.to_string().contains("Git rejected the push"));
+                assert_eq!(retained.recovery_from, Some(Phase::PushStarted));
+                fs::remove_file(receive_hook).unwrap();
+                let resume_state =
+                    git::preflight_resume(&SystemRunner, &state.root, &retained).unwrap();
+                assert_eq!(
+                    resume(&fake, &store, &resume_state, &paths)
+                        .unwrap_err()
+                        .exit_code(),
+                    9
+                );
+            } else {
+                assert_eq!(error.exit_code(), 9, "{error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("upstream branch does not point to the starting commit")
+                );
+                assert_eq!(retained, validated);
+            }
+
+            assert_eq!(
+                git::remote_tip(&SystemRunner, &state.root, endpoint, "main")
+                    .unwrap()
+                    .as_deref(),
+                Some(expected_tip.as_str())
+            );
+            assert_eq!(
+                git::git_text(&SystemRunner, &state.root, ["rev-parse", "HEAD"]).unwrap(),
+                commit
+            );
+            assert!(
+                git::git_text(&SystemRunner, &state.root, ["status", "--porcelain"])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                fs::read(store.directory().join("displaced.lock")).unwrap(),
+                original
+            );
+            assert_eq!(store.load().unwrap(), retained);
+            let calls = fake.calls.borrow();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.program == "git" && call.args[0] == "push")
+                    .count(),
+                usize::from(rejects_push)
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.program == "git" && call.args[0] == "commit")
+                    .count(),
+                1
+            );
+            assert!(!calls.iter().any(|call| call.program == "sudo"));
+        }
+    }
+
+    fn configure_publish_upstream(initial: &GitState, remote: &Path) -> GitState {
+        git::git_text(&SystemRunner, remote, ["init", "--bare"]).unwrap();
+        git::git_text(
+            &SystemRunner,
+            &initial.root,
+            ["remote", "add", "origin", remote.to_str().unwrap()],
+        )
+        .unwrap();
+        git::git_text(
+            &SystemRunner,
+            &initial.root,
+            ["push", "-u", "origin", "main"],
+        )
+        .unwrap();
+        preflight(&SystemRunner, &initial.root, true, true).unwrap()
+    }
+
+    #[test]
     fn publish_withholds_push_until_clean_revision_validation() {
         for failed in [
             None,
@@ -1758,20 +1946,7 @@ mod tests {
                 setup(false);
             let remote = tempfile::tempdir().unwrap();
             let endpoint = remote.path().to_str().unwrap();
-            git::git_text(&SystemRunner, remote.path(), ["init", "--bare"]).unwrap();
-            git::git_text(
-                &SystemRunner,
-                &initial.root,
-                ["remote", "add", "origin", endpoint],
-            )
-            .unwrap();
-            git::git_text(
-                &SystemRunner,
-                &initial.root,
-                ["push", "-u", "origin", "main"],
-            )
-            .unwrap();
-            let state = preflight(&SystemRunner, &initial.root, true, true).unwrap();
+            let state = configure_publish_upstream(&initial, remote.path());
             let cli = Cli::try_parse_from(["nixos-update", "--publish", "--all-hosts", "--push"])
                 .unwrap();
             let store = JournalStore::new(state_dir.path().join("active"));
@@ -1781,7 +1956,7 @@ mod tests {
                 fake.revision_hosts.replace(vec!["web".into()]);
             }
             let hosts = vec!["db.prod".into(), "web".into()];
-            let result = run_publish(
+            let result = run_publish_with_inspector(
                 &fake,
                 &cli,
                 &state,
@@ -1789,6 +1964,7 @@ mod tests {
                 &candidate,
                 hosts,
                 store.directory(),
+                LockInspector::Fixture,
             );
             let journal = store.load().unwrap();
             let commit = journal.commit.as_deref().unwrap();
@@ -3026,6 +3202,7 @@ mod tests {
             store: &store,
             state: &state,
             paths: Some(&paths),
+            lock_inspector: paths.lock_inspector,
             journal,
         };
         tx.install().unwrap();

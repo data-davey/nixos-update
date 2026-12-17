@@ -22,12 +22,29 @@ The GitHub and Gitea CI workflows expose this test through the opt-in
 `run_vm_test` workflow dispatch input. The Gitea VM job requires a runner
 labelled `nix`, `x86_64` and `qemu`.
 
+## Foreign-system builder check
+
+On a Linux coordinator with a Nix builder configured for the other architecture,
+run the opt-in check using that target system. For an x86_64 coordinator with an
+AArch64 builder, use:
+
+```sh
+NIXOS_UPDATE_TEST_FOREIGN_SYSTEM=aarch64-linux \
+  nix develop --command with-clean-git-env cargo test --locked \
+  nix::foreign_builder_test -- --ignored --nocapture
+```
+
+The check validates a fresh NixOS closure from an immutable fixture revision
+using the project's pinned Nixpkgs. It sets local build jobs to zero, roots
+and verifies the returned closure, and checks the target architecture in the
+system's Bash binary. The coordinator's system profiles stay intact.
+
 ## Architecture
 
 | File | Responsibility |
 | --- | --- |
 | [nix/vm-test.nix](../../nix/vm-test.nix) | Defines the VM, prepares fixture templates and provisions target build dependencies. |
-| [test.py](test.py) | Orchestrates the six subtests and checks their results. |
+| [test.py](test.py) | Runs discovery, build-only, activation recovery and publication recovery in the guest. |
 | [setup.sh](setup.sh) | Initialises the system profile, local repositories and fault-injection wrapper. |
 | [fixtures/common-configuration.nix](fixtures/common-configuration.nix) | Shared user, hostname, tools and system settings. |
 | [fixtures/target-configuration.nix](fixtures/target-configuration.nix) | Target VM configuration and generation marker. |
@@ -73,14 +90,16 @@ NixOS installations.
 | Publish a second upstream update | Commit and publish a distinct marker for the next transaction. |
 | Recover from interruption after activation | Resume without reporting another build or activation; verify the active closure remains unchanged and the second marker is present. |
 | No pending updates | A repeat invocation reports `Inputs: no changes`. |
+| Recover publication after its local commit | Interrupt `--publish --all-hosts --push` before clean-revision validation. Resume validates both targets and pushes the existing commit while preserving the coordinator's current system and raw profile link. |
 
 The Git wrapper checks the active transaction journal for the requested
-`built` or `activated` phase and sends SIGKILL to its parent updater
+`built`, `activated`, or `committed` phase and sends SIGKILL to its parent updater
 process. The test expects exit status 137 and checks that the remote branch
-has not advanced before resuming. Both recovery scenarios verify commit
-ancestry, matching current-system and system-profile closures, removal of
-the active journal and byte-for-byte agreement between the pushed and live
-lock files. The test also checks that resume does not report another build.
+has not advanced before resuming. The activation cases verify commit ancestry,
+matching current-system and system-profile closures, journal retirement and
+agreement between the pushed and live lock files. They also check that resume
+skips rebuilding. The publication case verifies that resume builds the clean
+revision for both selected hosts and keeps the local commit and system links intact.
 
 ## Maintenance and limits
 
