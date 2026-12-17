@@ -99,10 +99,26 @@ pub fn transaction_dir(repo: &Path) -> Result<PathBuf, LockError> {
             });
         }
     }
-    File::open(&root)
-        .and_then(|directory| directory.sync_all())
-        .map_err(failure)?;
+    // Sync the entries leading to the journal, including directories left
+    // behind by a failed sync or created by an earlier read-only run.
+    sync_state_path(&root, |path| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?
+            .sync_all()
+    })?;
     Ok(root.join("active"))
+}
+
+fn sync_state_path(root: &Path, sync: impl Fn(&Path) -> io::Result<()>) -> Result<(), LockError> {
+    for path in root.ancestors() {
+        sync(path).map_err(|source| LockError::StateDirectory {
+            path: path.to_owned(),
+            source,
+        })?;
+    }
+    Ok(())
 }
 
 fn state_root(repo: &Path) -> Result<PathBuf, LockError> {
@@ -201,6 +217,38 @@ fn open_private_file(path: &Path) -> Result<File, LockError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_use_sync_retries_every_ancestor_before_mutation() {
+        use std::cell::RefCell;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("new/state/nixos-update");
+        ensure_private_dir(&root).unwrap();
+        let expected: Vec<_> = root.ancestors().map(Path::to_owned).collect();
+        let calls = RefCell::new(Vec::new());
+        for (index, failure) in expected.iter().enumerate() {
+            calls.borrow_mut().clear();
+            assert!(
+                sync_state_path(&root, |path| {
+                    calls.borrow_mut().push(path.to_owned());
+                    if path == failure {
+                        return Err(io::Error::other("injected directory sync failure"));
+                    }
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert_eq!(calls.borrow().as_slice(), &expected[..=index]);
+            assert!(!root.join("active").exists());
+        }
+        calls.borrow_mut().clear();
+        sync_state_path(&root, |path| {
+            calls.borrow_mut().push(path.to_owned());
+            File::open(path)?.sync_all()
+        })
+        .unwrap();
+        assert_eq!(*calls.borrow(), expected);
+    }
 
     #[test]
     fn lock_is_exclusive_per_repository() {

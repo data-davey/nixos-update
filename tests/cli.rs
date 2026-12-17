@@ -503,6 +503,83 @@ esac
 }
 
 #[test]
+fn publish_commits_locally_without_an_upstream_or_activation() {
+    if rerun_unprivileged("publish_commits_locally_without_an_upstream_or_activation") {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let repo = root.join("checkout");
+    let state = root.join("state");
+    let system = root.join("fixture-system");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir_all(system.join("bin")).unwrap();
+    fs::write(system.join("nixos-version"), "fixture").unwrap();
+    fs::write(system.join("bin/switch-to-configuration"), "fixture").unwrap();
+    let commands = FixtureCommands::new(&root);
+    commands.initialize_checkout(&repo);
+    let base = commands.git(&repo, &["rev-parse", "HEAD"]);
+    let profile_paths = ["/run/current-system", "/nix/var/nix/profiles/system"];
+    let profiles = profile_paths.map(|path| fs::read_link(path).ok());
+    let nix = commands.bin.join("nix");
+    fs::write(&nix, r#"#!/bin/sh
+set -eu
+case "$1" in
+    flake)
+        printf '%s\n' '{"version":7,"root":"root","nodes":{"root":{"inputs":{"deps":"deps"}},"deps":{"locked":{"rev":"123456789abc"}}}}' > "$6"
+        ;;
+    eval) printf '["db.prod"]\n' ;;
+    build)
+        if [ "${2:-}" = --no-accept-flake-config ]; then
+            printf '%s\n' '--out-link --print-out-paths --no-update-lock-file --no-write-lock-file'
+            exit 0
+        fi
+        while [ "$1" != --out-link ]; do shift; done
+        case "$2" in
+            *publish-candidate-0) test "$(git -C "$REPO" rev-parse HEAD)" = "$BASE" ;;
+            *publish-revision-0)
+                commit=$(git -C "$REPO" rev-parse HEAD)
+                test "$commit" != "$BASE"
+                test -z "$(git status --porcelain)"
+                case "$3" in *"?rev=$commit"'#.nixosConfigurations."db.prod".config.system.build.toplevel') ;; *) exit 91 ;; esac
+                ;;
+            *) exit 91 ;;
+        esac
+        ln -s "$CLOSURE" "$2"
+        printf '%s\n' "$CLOSURE"
+        ;;
+    path-info) test "$2" = "$CLOSURE"; printf '%s\n' "$2" ;;
+    *) exit 91 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&nix, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = commands
+        .updater()
+        .env("XDG_STATE_HOME", &state)
+        .env("REPO", &repo)
+        .env("BASE", String::from_utf8_lossy(&base).trim())
+        .env("CLOSURE", &system)
+        .args(["--publish", "--host", "db.prod", "--flake"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("committed locally"));
+    assert_eq!(commands.git(&repo, &["rev-parse", "HEAD^"]), base);
+    assert_eq!(
+        commands.git(
+            &repo,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
+        ),
+        b"flake.lock\n"
+    );
+    assert!(commands.git(&repo, &["status", "--porcelain"]).is_empty());
+    assert!(commands.git(&repo, &["remote"]).is_empty());
+    assert_eq!(profile_paths.map(|path| fs::read_link(path).ok()), profiles);
+    assert!(!state.join("nixos-update/active").exists());
+}
+
+#[test]
 fn converted_private_checkout_is_rejected_before_nix_runs() {
     if rerun_unprivileged("converted_private_checkout_is_rejected_before_nix_runs") {
         return;

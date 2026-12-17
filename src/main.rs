@@ -37,7 +37,10 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     };
-    let mutating = matches!(cli.mode(), cli::Mode::Update | cli::Mode::Resume);
+    let mutating = matches!(
+        cli.mode(),
+        cli::Mode::Update | cli::Mode::Publish | cli::Mode::Resume
+    );
     let _host_lock = if mutating {
         match repository_lock::RepositoryLock::acquire_host(&canonical_flake) {
             Ok(lock) => Some(lock),
@@ -68,7 +71,7 @@ fn run(cli: Cli) -> i32 {
     } else {
         None
     };
-    if cli.mode() == cli::Mode::Update {
+    if matches!(cli.mode(), cli::Mode::Update | cli::Mode::Publish) {
         let path = transaction_directory
             .as_ref()
             .expect("update has a transaction directory");
@@ -136,7 +139,7 @@ fn run(cli: Cli) -> i32 {
             }
         };
     }
-    let require_branch = cli.mode() == cli::Mode::Update;
+    let require_branch = matches!(cli.mode(), cli::Mode::Update | cli::Mode::Publish);
     let state = match git::preflight(&runner, &canonical_flake, require_branch, cli.pushes()) {
         Ok(state) => state,
         Err(error) => {
@@ -225,7 +228,10 @@ fn run(cli: Cli) -> i32 {
         println!("Inputs: no changes");
         return 0;
     }
-    if matches!(cli.mode(), cli::Mode::Update | cli::Mode::BuildOnly) {
+    if matches!(
+        cli.mode(),
+        cli::Mode::Update | cli::Mode::BuildOnly | cli::Mode::Publish
+    ) {
         if let Err(error) = nix::verify_build_capabilities(&runner) {
             eprintln!("preflight failed: {error}");
             return 3;
@@ -251,7 +257,32 @@ fn run(cli: Cli) -> i32 {
             );
             0
         }
-        cli::Mode::BuildOnly => build_only(&cli, &runner, &state, &baseline, &candidate),
+        cli::Mode::BuildOnly | cli::Mode::Publish => {
+            let available = match candidate.list_hosts(&runner) {
+                Ok(hosts) => hosts,
+                Err(error) => {
+                    eprintln!("candidate host discovery failed: {error}");
+                    return 5;
+                }
+            };
+            let hosts = match select_build_hosts(&cli, &runner, &available) {
+                Ok(hosts) => hosts,
+                Err(error) => {
+                    eprintln!("configuration error: {error}");
+                    return 2;
+                }
+            };
+            if cli.mode() == cli::Mode::BuildOnly {
+                return build_only(&hosts, &runner, &state, &baseline, &candidate);
+            }
+            let directory = transaction_directory
+                .as_deref()
+                .expect("publish has transaction state");
+            let result = workflow::run_publish(
+                &runner, &cli, &state, &baseline, &candidate, hosts, directory,
+            );
+            report_mutation(result, directory, &canonical_flake)
+        }
         cli::Mode::Update => {
             let host = match selected_host(&cli, &runner) {
                 Ok(host) => host,
@@ -261,7 +292,10 @@ fn run(cli: Cli) -> i32 {
                 }
             };
             println!("Target configuration: {}#{host}", state.root.display());
-            match workflow::run_update(
+            let directory = transaction_directory
+                .as_deref()
+                .expect("update has transaction state");
+            let result = workflow::run_update(
                 &runner,
                 &cli,
                 &state,
@@ -269,80 +303,65 @@ fn run(cli: Cli) -> i32 {
                 &candidate,
                 &host,
                 &workflow::SystemPaths::default(),
-                transaction_directory
-                    .as_deref()
-                    .expect("update mode has transaction directory"),
-            ) {
-                Ok(message) => {
-                    println!("Complete: {message}");
-                    0
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    let store = transaction::JournalStore::new(
-                        transaction_directory.as_ref().expect("update has state"),
-                    );
-                    if let Ok(journal) = store.load() {
-                        eprintln!(
-                            "{}",
-                            workflow::recovery_summary(
-                                &store,
-                                &journal,
-                                &workflow::SystemPaths::default()
-                            )
-                        );
-                        let phase = journal.recovery_from.unwrap_or(journal.phase);
-                        if matches!(
-                            phase,
-                            transaction::Phase::Built
-                                | transaction::Phase::LockInstalled
-                                | transaction::Phase::Activated
-                                | transaction::Phase::Committed
-                                | transaction::Phase::Pushed
-                        ) {
-                            let checkout = canonical_flake.to_string_lossy().replace('\'', "'\\''");
-                            eprintln!(
-                                "After resolving the reported condition, run nixos-update --resume --flake '{checkout}'."
-                            );
-                        }
-                    }
-                    error.exit_code()
-                }
-            }
+                directory,
+            );
+            report_mutation(result, directory, &canonical_flake)
         }
         cli::Mode::ListHosts | cli::Mode::Resume => unreachable!("mode already handled"),
     }
 }
 
+fn report_mutation(
+    result: Result<String, workflow::WorkflowError>,
+    directory: &std::path::Path,
+    checkout: &std::path::Path,
+) -> i32 {
+    match result {
+        Ok(message) => {
+            println!("Complete: {message}");
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            let store = transaction::JournalStore::new(directory);
+            if let Ok(journal) = store.load() {
+                eprintln!(
+                    "{}",
+                    workflow::recovery_summary(&store, &journal, &workflow::SystemPaths::default())
+                );
+                let phase = journal.recovery_from.unwrap_or(journal.phase);
+                if matches!(
+                    phase,
+                    transaction::Phase::Built
+                        | transaction::Phase::LockInstalled
+                        | transaction::Phase::Activated
+                        | transaction::Phase::Committed
+                        | transaction::Phase::RevisionValidated
+                        | transaction::Phase::Pushed
+                ) {
+                    let checkout = checkout.to_string_lossy().replace('\'', "'\\''");
+                    eprintln!(
+                        "After resolving the reported condition, run nixos-update --resume --flake '{checkout}'."
+                    );
+                }
+            }
+            error.exit_code()
+        }
+    }
+}
+
 fn build_only<R: CommandRunner>(
-    cli: &Cli,
+    hosts: &[String],
     runner: &R,
     state: &git::GitState,
     baseline: &git::SafetySnapshot,
     candidate: &nix::Candidate,
 ) -> i32 {
-    let available = match candidate.list_hosts(runner) {
-        Ok(hosts) => hosts,
-        Err(error) => {
-            eprintln!("candidate host discovery failed: {error}");
-            return 5;
-        }
-    };
-    let hosts = match select_build_hosts(cli, runner, &available) {
-        Ok(hosts) => hosts,
-        Err(error) => {
-            eprintln!("configuration error: {error}");
-            return 2;
-        }
-    };
     for (index, host) in hosts.iter().enumerate() {
         println!("Target configuration: {}#{host}", state.root.display());
         let root = candidate.build_root(index);
         let result = nix::build_candidate(runner, candidate, host, &root).and_then(|closure| {
-            if !nix::is_rooted_system_closure(&closure, &root) {
-                return Err(nix::BuildError::InvalidClosure);
-            }
-            nix::verify_registered_closure(runner, &closure, None)?;
+            nix::verify_rooted_closure(runner, &closure, &root)?;
             Ok(closure)
         });
         match result {

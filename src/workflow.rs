@@ -17,8 +17,9 @@ use crate::{
     git::{self, GitState, RevalidationError, SafetySnapshot},
     nix::{self, BuildError, Candidate},
     transaction::{
-        FileIdentity, Journal, JournalError, JournalStart, JournalStore, LockExchange, Phase,
-        RequestedFlags, SystemSnapshot, hash, rename_with_flags,
+        FileIdentity, Journal, JournalError, JournalStart, JournalStore, LockExchange, Operation,
+        Phase, PublishEvidence, RequestedFlags, RevisionEvidence, SystemSnapshot, hash,
+        rename_with_flags,
     },
 };
 
@@ -42,6 +43,11 @@ pub enum WorkflowError {
     Push(String),
     #[error("recovery required: {0}")]
     Recovery(String),
+    #[error("{primary}; journal update failed: {journal}")]
+    JournalWhileHandling {
+        primary: Box<WorkflowError>,
+        journal: JournalError,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +77,7 @@ impl WorkflowError {
             Self::Activation(_) => 6,
             Self::Commit(_) => 7,
             Self::Push(_) => 8,
+            Self::JournalWhileHandling { primary, .. } => primary.exit_code(),
             _ => 9,
         }
     }
@@ -80,7 +87,7 @@ struct Transaction<'a, R> {
     runner: &'a R,
     store: &'a JournalStore,
     state: &'a GitState,
-    paths: &'a SystemPaths,
+    paths: Option<&'a SystemPaths>,
     journal: Journal,
 }
 
@@ -93,6 +100,58 @@ pub fn run_update<R: CommandRunner>(
     candidate: &Candidate,
     host: &str,
     system_paths: &SystemPaths,
+    transaction_directory: &Path,
+) -> Result<String, WorkflowError> {
+    run_transaction(
+        runner,
+        cli,
+        git_state,
+        baseline,
+        candidate,
+        host,
+        Some(system_paths),
+        Operation::ActivateLocal,
+        transaction_directory,
+    )
+}
+
+pub fn run_publish<R: CommandRunner>(
+    runner: &R,
+    cli: &Cli,
+    state: &GitState,
+    baseline: &SafetySnapshot,
+    candidate: &Candidate,
+    hosts: Vec<String>,
+    transaction_directory: &Path,
+) -> Result<String, WorkflowError> {
+    run_transaction(
+        runner,
+        cli,
+        state,
+        baseline,
+        candidate,
+        "",
+        None,
+        Operation::Publish(PublishEvidence {
+            hosts,
+            all_hosts: cli.all_hosts,
+            candidate_closures: Vec::new(),
+            revision: None,
+        }),
+        transaction_directory,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_transaction<R: CommandRunner>(
+    runner: &R,
+    cli: &Cli,
+    git_state: &GitState,
+    baseline: &SafetySnapshot,
+    candidate: &Candidate,
+    host: &str,
+    system_paths: Option<&SystemPaths>,
+    operation: Operation,
     transaction_directory: &Path,
 ) -> Result<String, WorkflowError> {
     if git_state.head != baseline.head || git_state.branch != baseline.branch {
@@ -109,7 +168,7 @@ pub fn run_update<R: CommandRunner>(
     )?;
     let live = git_state.root.join("flake.lock");
     let (live_file, original_lock) = system_paths
-        .lock_inspector
+        .map_or(LockInspector::Native, |paths| paths.lock_inspector)
         .open(&live)
         .map_err(WorkflowError::Preflight)?;
     let lock_metadata = live_file.metadata().map_err(WorkflowError::Preflight)?;
@@ -118,13 +177,18 @@ pub fn run_update<R: CommandRunner>(
             "live flake.lock changed during preparation".into(),
         ));
     }
-    let original_system = checked_system(system_paths).map_err(WorkflowError::Preflight)?;
-    if original_system.current_closure != original_system.profile_closure {
-        return Err(WorkflowError::Preflight(io::Error::other(
-            "current-system and system-profile disagree before update",
-        )));
-    }
-    activation_command(runner, system_paths).map_err(WorkflowError::Preflight)?;
+    let original_system = if let Some(paths) = system_paths {
+        let system = checked_system(paths).map_err(WorkflowError::Preflight)?;
+        if system.current_closure != system.profile_closure {
+            return Err(WorkflowError::Preflight(io::Error::other(
+                "current-system and system-profile disagree before update",
+            )));
+        }
+        activation_command(runner, paths).map_err(WorkflowError::Preflight)?;
+        system
+    } else {
+        SystemSnapshot::default()
+    };
     check_install_filesystem(
         &git_state.root,
         transaction_directory,
@@ -144,6 +208,7 @@ pub fn run_update<R: CommandRunner>(
             original_index: Some(baseline.index_hash.clone()),
             repository_id: Some(directory_identity(git_state.root.join(".git"))?),
             original_lock_id: Some(FileIdentity::from(&lock_metadata)),
+            operation,
             flags: RequestedFlags {
                 inputs: cli.inputs.clone(),
                 build_only: false,
@@ -162,13 +227,22 @@ pub fn run_update<R: CommandRunner>(
         journal,
     };
     tx.transition(Phase::BuildStarted)?;
-    let root = store.directory().join("built-system");
-    let build = nix::build_candidate(runner, candidate, host, &root);
-    let closure = match build.and_then(|closure| {
-        validate_closure(runner, system_paths, &closure, &root)?;
-        Ok(closure)
-    }) {
-        Ok(closure) => closure,
+    let build = if let Some(evidence) = tx.journal.publish() {
+        let hosts = evidence.hosts.clone();
+        tx.build_publish_hosts(&hosts, false, |host, root| {
+            nix::build_candidate(runner, candidate, host, root)
+        })
+    } else {
+        let paths = tx.local_paths()?;
+        let root = store.directory().join("built-system");
+        nix::build_candidate(runner, candidate, host, &root).and_then(|closure| {
+            validate_closure(runner, paths, &closure, &root)?;
+            println!("Build: verified {}", closure.display());
+            Ok(vec![closure])
+        })
+    };
+    let result = match build {
+        Ok(closures) => closures,
         Err(error @ BuildError::UncertainExecution(_)) => {
             return Err(tx.fail(WorkflowError::Build(error)));
         }
@@ -183,19 +257,25 @@ pub fn run_update<R: CommandRunner>(
     };
     tx.check_original(false)?;
     tx.check_system(false)?;
-    println!("Build: verified {}", closure.display());
-    tx.journal.built_closure = Some(closure);
+    if let Some(Operation::Publish(evidence)) = &mut tx.journal.operation {
+        evidence.candidate_closures = result;
+    } else {
+        tx.journal.built_closure = result.into_iter().next();
+    }
     tx.transition(Phase::Built)?;
     tx.install()?;
-    tx.activate()?;
-    tx.finish_activated(
-        &candidate
-            .changes
-            .iter()
-            .map(|change| change.summary())
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    let summary = candidate
+        .changes
+        .iter()
+        .map(|change| change.summary())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if tx.journal.publish().is_some() {
+        tx.finish_publish_install(&summary)
+    } else {
+        tx.activate()?;
+        tx.finish_activated(&summary)
+    }
 }
 
 fn check_install_filesystem(
@@ -261,11 +341,12 @@ pub fn resume<R: CommandRunner>(
         ));
     }
     let phase = journal.recovery_from.unwrap_or(journal.phase);
+    let publish = journal.publish().is_some();
     let mut tx = Transaction {
         runner,
         store,
         state,
-        paths,
+        paths: (!publish).then_some(paths),
         journal,
     };
     match phase {
@@ -274,11 +355,15 @@ pub fn resume<R: CommandRunner>(
         Phase::RestoreStarted => return Err(tx.manual("lock restoration was interrupted; preserve and compare the live lock and both retained names")),
         Phase::PushStarted => return Err(tx.manual(tx.journal.failure_summary.as_deref().unwrap_or("push outcome uncertain; inspect the remote branch and reconcile manually"))),
         Phase::BuildStarted => return Err(tx.manual("interrupted build child ownership is unknown; verify quiescence and archive manually")),
+        Phase::RevisionValidationStarted => return Err(tx.manual(tx.journal.failure_summary.as_deref().unwrap_or("clean revision validation was interrupted; inspect the retained commit and build roots"))),
         Phase::RecoveryRequired => return Err(tx.manual("no interrupted phase is recorded")),
         _ => {}
     }
     if tx.journal.phase == Phase::RecoveryRequired {
         tx.store.resume_phase(&mut tx.journal)?;
+    }
+    if publish {
+        return tx.resume_publish(phase);
     }
     match phase {
         Phase::Prepared => tx.abort(),
@@ -309,13 +394,53 @@ pub fn resume<R: CommandRunner>(
 }
 
 impl<R: CommandRunner> Transaction<'_, R> {
+    fn resume_publish(&mut self, phase: Phase) -> Result<String, WorkflowError> {
+        match phase {
+            Phase::Prepared => self.abort(),
+            Phase::Built => {
+                self.install()?;
+                self.finish_publish_install("Recovered an interrupted nixos-update publication.")
+            }
+            Phase::LockInstallStarted => {
+                self.reconcile_install()?;
+                self.finish_publish_install("Recovered an interrupted nixos-update publication.")
+            }
+            Phase::LockInstalled => {
+                self.finish_publish_install("Recovered an interrupted nixos-update publication.")
+            }
+            Phase::Committed => self.validate_publish_revision(),
+            Phase::RevisionValidated | Phase::Pushed => self.finish_committed(),
+            Phase::Completed | Phase::Aborted => {
+                self.store.remove_completed(&self.journal)?;
+                Ok("Retired the terminal publication.".into())
+            }
+            _ => Err(self.manual("the phase cannot be resumed as publication")),
+        }
+    }
+
+    fn local_paths(&self) -> Result<&SystemPaths, WorkflowError> {
+        self.paths
+            .ok_or_else(|| self.manual("activation requires a local update transaction"))
+    }
+
+    fn lock_inspector(&self) -> LockInspector {
+        self.paths
+            .map_or(LockInspector::Native, |paths| paths.lock_inspector)
+    }
+
     fn transition(&mut self, phase: Phase) -> Result<(), WorkflowError> {
         self.store.transition(&mut self.journal, phase)?;
         Ok(())
     }
 
     fn manual(&self, reason: &str) -> WorkflowError {
-        let targets = read_system(self.paths);
+        let Some(paths) = self.paths else {
+            return WorkflowError::Recovery(format!(
+                "{reason}. {}",
+                publish_recovery_summary(self.store, &self.journal)
+            ));
+        };
+        let targets = read_system(paths);
         WorkflowError::Recovery(format!(
             "{reason}. Transaction {} ({:?}), journal {}. current-system={:?}, system-profile={:?}; original lock {}, candidate lock {}. Preserve the journal and live files. See README.md for manual recovery.",
             self.journal.transaction_id,
@@ -329,10 +454,9 @@ impl<R: CommandRunner> Transaction<'_, R> {
     }
 
     fn check_repository_identity(&self) -> Result<(), WorkflowError> {
-        if let Some(expected) = &self.journal.repository_id {
-            if directory_identity(self.state.root.join(".git"))? != *expected {
-                return Err(self.manual("repository directory identity changed"));
-            }
+        let actual = directory_identity(self.state.root.join(".git"))?;
+        if self.journal.repository_id.as_ref() != Some(&actual) {
+            return Err(self.manual("repository directory identity changed"));
         }
         Ok(())
     }
@@ -341,28 +465,20 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_repository_identity()?;
         if !installed {
             let (file, bytes) = self
-                .paths
-                .lock_inspector
+                .lock_inspector()
                 .open(&self.state.root.join("flake.lock"))?;
             if hash(&bytes) != self.journal.original_lock_hash
-                || self.journal.original_lock_id.as_ref().is_some_and(|id| {
-                    file.metadata()
-                        .ok()
-                        .map(|metadata| FileIdentity::from(&metadata))
-                        .as_ref()
-                        != Some(id)
-                })
+                || self.journal.original_lock_id.as_ref()
+                    != Some(&FileIdentity::from(&file.metadata()?))
             {
                 return Err(self.manual("original lock identity, metadata or bytes changed"));
             }
         }
-        let actual =
-            git::safety_snapshot(self.runner, &self.state.root).map_err(RevalidationError::from)?;
         let index = self
             .journal
             .original_index
             .as_deref()
-            .unwrap_or(&actual.index_hash);
+            .ok_or_else(|| self.manual("journal lacks original index evidence"))?;
         let expected_hash = if installed {
             &self.journal.candidate_lock_hash
         } else {
@@ -374,9 +490,6 @@ impl<R: CommandRunner> Transaction<'_, R> {
             index_hash: index.to_owned(),
             original_lock_hash: self.journal.original_lock_hash.clone(),
         };
-        if self.journal.original_index.is_none() && self.journal.phase != Phase::Prepared {
-            return Err(self.manual("journal lacks original index evidence"));
-        }
         if installed {
             self.check_live_candidate()?;
         }
@@ -397,8 +510,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
             .as_ref()
             .ok_or_else(|| self.manual("missing candidate installation evidence"))?;
         let (file, bytes) = self
-            .paths
-            .lock_inspector
+            .lock_inspector()
             .open(&self.state.root.join("flake.lock"))?;
         if FileIdentity::from(&file.metadata()?) != exchange.candidate
             || hash(&bytes) != self.journal.candidate_lock_hash
@@ -409,6 +521,9 @@ impl<R: CommandRunner> Transaction<'_, R> {
     }
 
     fn check_system(&self, activated: bool) -> Result<(), WorkflowError> {
+        let Some(paths) = self.paths else {
+            return Ok(());
+        };
         let expected = if activated {
             self.journal
                 .activated_system
@@ -417,7 +532,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         } else {
             &self.journal.original_system
         };
-        if &checked_system(self.paths)? != expected {
+        if &checked_system(paths)? != expected {
             return Err(self.manual("system identity changed since the transaction observation"));
         }
         Ok(())
@@ -439,16 +554,75 @@ impl<R: CommandRunner> Transaction<'_, R> {
             .ok_or_else(|| self.manual("journal has no built closure"))?;
         validate_closure(
             self.runner,
-            self.paths,
+            self.local_paths()?,
             closure,
             &self.store.directory().join("built-system"),
         )?;
         Ok(closure.clone())
     }
 
+    fn build_publish_hosts(
+        &self,
+        hosts: &[String],
+        revision: bool,
+        build: impl Fn(&str, &Path) -> Result<PathBuf, BuildError>,
+    ) -> Result<Vec<PathBuf>, BuildError> {
+        let phase = if revision {
+            "Clean revision"
+        } else {
+            "Candidate"
+        };
+        let mut closures = Vec::with_capacity(hosts.len());
+        for (index, host) in hosts.iter().enumerate() {
+            let root = self
+                .store
+                .directory()
+                .join(PublishEvidence::root_name(index, revision));
+            let closure = build(host, &root)
+                .and_then(|closure| {
+                    nix::verify_rooted_closure(self.runner, &closure, &root)?;
+                    Ok(closure)
+                })
+                .inspect_err(|error| {
+                    eprintln!("{phase} build failed for {host}: {error}");
+                    if index + 1 < hosts.len() {
+                        eprintln!("Unbuilt hosts: {}", hosts[index + 1..].join(", "));
+                    }
+                })?;
+            println!("{phase} build: verified {host} ({})", closure.display());
+            closures.push(closure);
+        }
+        Ok(closures)
+    }
+
+    fn verify_publish_roots(
+        &self,
+        closures: &[PathBuf],
+        revision: bool,
+    ) -> Result<(), WorkflowError> {
+        for (index, closure) in closures.iter().enumerate() {
+            let root = self
+                .store
+                .directory()
+                .join(PublishEvidence::root_name(index, revision));
+            nix::verify_rooted_closure(self.runner, closure, &root)?;
+        }
+        Ok(())
+    }
+
+    fn verify_candidate_builds(&self) -> Result<(), WorkflowError> {
+        if let Some(evidence) = self.journal.publish() {
+            self.verify_publish_roots(&evidence.candidate_closures, false)
+        } else {
+            self.verify_closure().map(|_| ())
+        }
+    }
+
     fn install(&mut self) -> Result<(), WorkflowError> {
-        activation_command(self.runner, self.paths)?;
-        self.verify_closure()?;
+        if let Some(paths) = self.paths {
+            activation_command(self.runner, paths)?;
+        }
+        self.verify_candidate_builds()?;
         self.check_original(false)?;
         self.check_system(false)?;
         if !self.journal.flags.no_push {
@@ -456,7 +630,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         }
         let live = self.state.root.join("flake.lock");
         let staged = self.store.directory().join("displaced.lock");
-        let (original, bytes) = self.paths.lock_inspector.open(&live)?;
+        let (original, bytes) = self.lock_inspector().open(&live)?;
         let metadata = original.metadata()?;
         if hash(&bytes) != self.journal.original_lock_hash {
             return Err(self.manual("live lock changed before staging"));
@@ -477,7 +651,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 file
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let (file, bytes) = self.paths.lock_inspector.open(&staged).map_err(|_| {
+                let (file, bytes) = self.lock_inspector().open(&staged).map_err(|_| {
                     self.manual(
                         "a previously staged lock is unsafe; preserve it for manual inspection",
                     )
@@ -502,7 +676,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_original(false)?;
         self.check_system(false)?;
         preserve_exchange(
-            self.paths.lock_inspector,
+            self.lock_inspector(),
             &live,
             &staged,
             &exchange,
@@ -523,25 +697,26 @@ impl<R: CommandRunner> Transaction<'_, R> {
             })?;
         let live = self.state.root.join("flake.lock");
         let staged = self.store.directory().join("displaced.lock");
-        let paths = ExchangePaths::open(self.paths.lock_inspector, &live, &staged)?;
+        let paths = ExchangePaths::open(self.lock_inspector(), &live, &staged)?;
         paths.verify(exchange, &self.journal.original_lock_hash, &self.journal.candidate_lock_hash)
             .map_err(|_| self.manual("lock write was interrupted; preserve and compare the live lock and both retained names"))?;
         self.check_original(true)?;
         self.check_system(false)?;
-        self.verify_closure()?;
+        self.verify_candidate_builds()?;
         self.transition(Phase::LockInstalled)
     }
 
     fn activate(&mut self) -> Result<(), WorkflowError> {
         let closure = self.verify_closure()?;
-        let switch = activation_command(self.runner, self.paths)?.args([closure.as_os_str()]);
+        let switch =
+            activation_command(self.runner, self.local_paths()?)?.args([closure.as_os_str()]);
         self.check_original(true)?;
         self.check_system(false)?;
         self.transition(Phase::ActivationStarted)?;
         self.check_original(true)?;
         self.check_system(false)?;
         let output = self.runner.run_interactive(&switch);
-        let observed = read_system(self.paths);
+        let observed = read_system(self.local_paths()?);
         self.journal.switch_exit = output.as_ref().ok().and_then(|out| out.code);
         if observed.current_system.is_none()
             || observed.system_profile.is_none()
@@ -573,6 +748,18 @@ impl<R: CommandRunner> Transaction<'_, R> {
         if self.journal.flags.no_commit {
             return self.complete("Activated; flake.lock is intentionally uncommitted. Git does not represent the activated configuration.".into());
         }
+        self.commit_lock(summary)?;
+        self.finish_committed()
+    }
+
+    fn finish_publish_install(&mut self, summary: &str) -> Result<String, WorkflowError> {
+        self.verify_candidate_builds()?;
+        self.check_original(true)?;
+        self.commit_lock(summary)?;
+        self.validate_publish_revision()
+    }
+
+    fn commit_lock(&mut self, summary: &str) -> Result<(), WorkflowError> {
         self.transition(Phase::CommitStarted)?;
         self.check_original(true)?;
         self.check_system(true)?;
@@ -599,7 +786,58 @@ impl<R: CommandRunner> Transaction<'_, R> {
         let commit = self.git_text(["rev-parse", "HEAD"])?;
         self.check_commit(&commit)?;
         self.journal.commit = Some(commit);
-        self.transition(Phase::Committed)?;
+        self.transition(Phase::Committed)
+    }
+
+    fn validate_publish_revision(&mut self) -> Result<String, WorkflowError> {
+        let commit = self
+            .journal
+            .commit
+            .clone()
+            .ok_or_else(|| self.manual("missing verified publication commit"))?;
+        let evidence = self
+            .journal
+            .publish()
+            .ok_or_else(|| self.manual("missing publication evidence"))?;
+        let hosts = evidence.hosts.clone();
+        let all_hosts = evidence.all_hosts;
+        self.check_commit(&commit)?;
+        self.verify_candidate_builds()?;
+        self.transition(Phase::RevisionValidationStarted)?;
+        let validation = (|| {
+            let source = nix::materialize_revision(
+                self.runner,
+                &self.state.root,
+                &commit,
+                &self.journal.candidate_lock_hash,
+            )?;
+            if all_hosts
+                && source
+                    .list_revision_hosts(self.runner)
+                    .map_err(|err| BuildError::Source(io::Error::other(err)))?
+                    != hosts
+            {
+                return Err(BuildError::Source(io::Error::other(
+                    "the clean commit exposes a different set of NixOS configurations",
+                )));
+            }
+            self.build_publish_hosts(&hosts, true, |host, root| {
+                source.build_revision(self.runner, host, root)
+            })
+        })();
+        let closures = match validation {
+            Ok(closures) => closures,
+            Err(error) => {
+                eprintln!("Clean revision {commit} retained for manual recovery.");
+                return Err(self.fail(error.into()));
+            }
+        };
+        self.check_commit(&commit)?;
+        let Some(Operation::Publish(evidence)) = &mut self.journal.operation else {
+            return Err(self.manual("missing publication operation"));
+        };
+        evidence.revision = Some(RevisionEvidence { commit, closures });
+        self.transition(Phase::RevisionValidated)?;
         self.finish_committed()
     }
 
@@ -651,13 +889,28 @@ impl<R: CommandRunner> Transaction<'_, R> {
             .commit
             .clone()
             .ok_or_else(|| self.manual("missing verified local commit"))?;
+        let publish = self.journal.publish().is_some();
+        if let Some(evidence) = self.journal.publish() {
+            let revision = evidence
+                .revision
+                .as_ref()
+                .filter(|revision| revision.commit == commit)
+                .ok_or_else(|| self.manual("missing clean revision validation receipt"))?;
+            self.verify_publish_roots(&revision.closures, true)?;
+        }
         self.check_commit(&commit)?;
         if self.journal.flags.no_push {
+            if publish {
+                return self.complete(format!("Validated and committed locally as {commit}."));
+            }
             return self.complete(format!(
                 "Activated and committed locally as {commit}; not pushed."
             ));
         }
-        if self.journal.phase == Phase::Committed {
+        if matches!(
+            self.journal.phase,
+            Phase::Committed | Phase::RevisionValidated
+        ) {
             let git::Upstream { remote, branch, .. } = self.checked_upstream()?;
             let push = CommandSpec::new("git")
                 .args([
@@ -690,12 +943,18 @@ impl<R: CommandRunner> Transaction<'_, R> {
                     "push outcome uncertain"
                 };
                 return Err(self.fail(WorkflowError::Push(format!(
-                    "{outcome} ({}). Activation and local commit {commit} retained. Inspect {remote} refs/heads/{branch} and reconcile manually.",
+                    "{outcome} ({}). Local commit {commit} retained. Inspect {remote} refs/heads/{branch} and reconcile manually.",
                     describe_outcome(&result)
                 ))));
             }
+            self.journal.push_receipt = Some(commit.clone());
             self.transition(Phase::Pushed)?;
             self.check_commit(&commit)?;
+        }
+        if publish {
+            return self.complete(format!(
+                "Validated {commit} and pushed to the configured upstream."
+            ));
         }
         self.complete(format!(
             "Activated, committed {commit}, and pushed to the configured upstream."
@@ -731,18 +990,13 @@ impl<R: CommandRunner> Transaction<'_, R> {
 
     fn fail(&mut self, primary: WorkflowError) -> WorkflowError {
         self.journal.failure_summary = Some(primary.to_string());
-        if let Err(error) = self.transition(Phase::RecoveryRequired) {
-            return match primary {
-                WorkflowError::Activation(message) => {
-                    WorkflowError::Activation(format!("{message}; journal update failed: {error}"))
-                }
-                WorkflowError::Commit(message) => {
-                    WorkflowError::Commit(format!("{message}; journal update failed: {error}"))
-                }
-                WorkflowError::Push(message) => {
-                    WorkflowError::Push(format!("{message}; journal update failed: {error}"))
-                }
-                other => other,
+        if let Err(error) = self
+            .store
+            .transition(&mut self.journal, Phase::RecoveryRequired)
+        {
+            return WorkflowError::JournalWhileHandling {
+                primary: Box::new(primary),
+                journal: error,
             };
         }
         primary
@@ -771,6 +1025,9 @@ impl<R: CommandRunner> Transaction<'_, R> {
 }
 
 pub fn recovery_summary(store: &JournalStore, journal: &Journal, paths: &SystemPaths) -> String {
+    if journal.publish().is_some() {
+        return publish_recovery_summary(store, journal);
+    }
     let now = read_system(paths);
     format!(
         "Transaction {} ({:?}) for {:?} host {}. Journal {}. Commit {:?}. Original {}, candidate {}. current-system={:?} (recorded {:?}), system-profile={:?} (recorded {:?}). Preserve all files and see README.md manual recovery.",
@@ -786,6 +1043,24 @@ pub fn recovery_summary(store: &JournalStore, journal: &Journal, paths: &SystemP
         journal.original_system.current_system,
         now.system_profile,
         journal.original_system.system_profile,
+    )
+}
+
+fn publish_recovery_summary(store: &JournalStore, journal: &Journal) -> String {
+    let hosts = journal
+        .publish()
+        .map(|evidence| evidence.hosts.join(", "))
+        .unwrap_or_default();
+    format!(
+        "Publication {} ({:?}) for {:?}, hosts [{}]. Journal {}. Commit {:?}. Original lock {}, candidate lock {}. Preserve the journal and live files. See README.md manual recovery.",
+        journal.transaction_id,
+        journal.recovery_from.unwrap_or(journal.phase),
+        journal.repository,
+        hosts,
+        store.directory().display(),
+        journal.commit,
+        journal.original_lock_hash,
+        journal.candidate_lock_hash,
     )
 }
 
@@ -1089,6 +1364,8 @@ mod tests {
         fail_commit: Cell<bool>,
         activation_then_fail: Cell<bool>,
         commit_then_fail: Cell<bool>,
+        revision_closure: PathBuf,
+        revision_hosts: RefCell<Vec<String>>,
         calls: RefCell<Vec<CommandSpec>>,
     }
 
@@ -1100,9 +1377,35 @@ mod tests {
                     fs::write(PathBuf::from(&spec.args[5]), &self.candidate)?;
                     Ok(success(Vec::new()))
                 }
+                "nix" if spec.args[0] == "eval" => {
+                    assert!(
+                        spec.args
+                            .last()
+                            .unwrap()
+                            .to_string_lossy()
+                            .contains("?rev=")
+                    );
+                    Ok(success(
+                        serde_json::to_vec(&*self.revision_hosts.borrow()).unwrap(),
+                    ))
+                }
+                "nix" if spec.args[0] == "path-info" => Ok(success(
+                    format!("{}\n", spec.args.last().unwrap().to_string_lossy()).into_bytes(),
+                )),
                 "nix" => {
+                    let revision_build = spec
+                        .args
+                        .last()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains("?rev=");
+                    let closure = if revision_build {
+                        &self.revision_closure
+                    } else {
+                        &self.closure
+                    };
                     if let Some(root) = spec.args.iter().position(|arg| arg == "--out-link") {
-                        symlink(&self.closure, &PathBuf::from(&spec.args[root + 1]))?;
+                        symlink(closure, &PathBuf::from(&spec.args[root + 1]))?;
                     }
                     if self.build_leaves_descendants.get() {
                         return Err(UncertainCommand::error("simulated live build descendant"));
@@ -1115,9 +1418,7 @@ mod tests {
                             stderr: b"fake failure".to_vec(),
                         })
                     } else {
-                        Ok(success(
-                            format!("{}\n", self.closure.display()).into_bytes(),
-                        ))
+                        Ok(success(format!("{}\n", closure.display()).into_bytes()))
                     }
                 }
                 "git" => SystemRunner.run(spec),
@@ -1291,6 +1592,8 @@ mod tests {
             fail_commit: Cell::new(false),
             activation_then_fail: Cell::new(false),
             commit_then_fail: Cell::new(false),
+            revision_closure: original_closure.clone(),
+            revision_hosts: RefCell::new(vec!["db.prod".into(), "web".into()]),
             calls: RefCell::new(Vec::new()),
         };
         let source = nix::materialize(&fake, &state.root, &baseline.head).unwrap();
@@ -1324,6 +1627,242 @@ mod tests {
         fs::create_dir_all(path.join("bin")).unwrap();
         fs::write(path.join("nixos-version"), "test").unwrap();
         fs::write(path.join("bin/switch-to-configuration"), "").unwrap();
+    }
+
+    #[test]
+    fn publish_resumes_durable_phases_without_system_profiles() {
+        for (failed, saved) in [
+            (Phase::LockInstallStarted, Phase::Built),
+            (Phase::LockInstalled, Phase::LockInstallStarted),
+            (Phase::CommitStarted, Phase::LockInstalled),
+            (Phase::RevisionValidationStarted, Phase::Committed),
+            (Phase::Completed, Phase::RevisionValidated),
+        ] {
+            let (
+                _repo,
+                state_dir,
+                _system,
+                _,
+                state,
+                baseline,
+                candidate,
+                fake,
+                paths,
+                old,
+                new,
+                original,
+            ) = setup(false);
+            let cli = Cli::try_parse_from(["nixos-update", "--publish", "--all-hosts"]).unwrap();
+            for path in [&paths.current_system, &paths.system_profile, &paths.boot_id] {
+                fs::remove_file(path).unwrap();
+            }
+            let store = JournalStore::new(state_dir.path().join("active"));
+            crate::transaction::fail_next_write_of(failed);
+            let hosts = vec!["db.prod".into(), "web".into()];
+            let error = run_publish(
+                &fake,
+                &cli,
+                &state,
+                &baseline,
+                &candidate,
+                hosts,
+                store.directory(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, WorkflowError::Journal(_)),
+                "{failed:?}: {error}"
+            );
+            let journal = store.load().unwrap();
+            assert_eq!(journal.phase, saved);
+            let publish = journal.publish().unwrap();
+            assert_eq!(publish.candidate_closures, [new.clone(), new]);
+            if saved == Phase::RevisionValidated {
+                assert_eq!(
+                    publish.revision.as_ref().unwrap().closures,
+                    [old.clone(), old]
+                );
+            }
+            let resume_state = git::preflight_resume(&SystemRunner, &state.root, &journal).unwrap();
+            assert!(
+                resume(&fake, &store, &resume_state, &paths)
+                    .unwrap()
+                    .contains("committed locally")
+            );
+            assert!(!store.exists());
+            let retired = state_dir
+                .path()
+                .join(format!("retired-{}", journal.transaction_id));
+            for phase in [false, true] {
+                for index in 0..2 {
+                    assert!(
+                        fs::symlink_metadata(
+                            retired.join(PublishEvidence::root_name(index, phase))
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            assert_eq!(fs::read(retired.join("displaced.lock")).unwrap(), original);
+            assert_eq!(
+                fs::read(state.root.join("flake.lock")).unwrap(),
+                candidate.lock()
+            );
+            let head = git::git_text(&SystemRunner, &state.root, ["rev-parse", "HEAD"]).unwrap();
+            let calls = fake.calls.borrow();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.program == "git" && call.args[0] == "commit")
+                    .count(),
+                1
+            );
+            let builds: Vec<_> = calls
+                .iter()
+                .filter(|call| call.program == "nix" && call.args[0] == "build")
+                .collect();
+            assert_eq!(builds.len(), 4);
+            assert!(builds[..2].iter().all(|call| {
+                !call
+                    .args
+                    .last()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("?rev=")
+            }));
+            assert!(builds[2..].iter().all(|call| {
+                call.args
+                    .last()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(&format!("?rev={head}#."))
+            }));
+            assert!(!calls.iter().any(|call| call.program == "sudo"
+                || call.program == "nixos-rebuild"
+                || call.program == "git"
+                    && (call.args[0] == "push" || call.args[0] == "ls-remote")));
+            assert!(!paths.current_system.exists());
+            assert!(!paths.system_profile.exists());
+        }
+    }
+
+    #[test]
+    fn publish_withholds_push_until_clean_revision_validation() {
+        for failed in [
+            None,
+            Some(Phase::RevisionValidationStarted),
+            Some(Phase::Pushed),
+            Some(Phase::Completed),
+        ] {
+            let (_repo, state_dir, _system, _, initial, baseline, candidate, fake, paths, _, _, _) =
+                setup(false);
+            let remote = tempfile::tempdir().unwrap();
+            let endpoint = remote.path().to_str().unwrap();
+            git::git_text(&SystemRunner, remote.path(), ["init", "--bare"]).unwrap();
+            git::git_text(
+                &SystemRunner,
+                &initial.root,
+                ["remote", "add", "origin", endpoint],
+            )
+            .unwrap();
+            git::git_text(
+                &SystemRunner,
+                &initial.root,
+                ["push", "-u", "origin", "main"],
+            )
+            .unwrap();
+            let state = preflight(&SystemRunner, &initial.root, true, true).unwrap();
+            let cli = Cli::try_parse_from(["nixos-update", "--publish", "--all-hosts", "--push"])
+                .unwrap();
+            let store = JournalStore::new(state_dir.path().join("active"));
+            if let Some(phase) = failed {
+                crate::transaction::fail_next_write_of(phase);
+            } else {
+                fake.revision_hosts.replace(vec!["web".into()]);
+            }
+            let hosts = vec!["db.prod".into(), "web".into()];
+            let result = run_publish(
+                &fake,
+                &cli,
+                &state,
+                &baseline,
+                &candidate,
+                hosts,
+                store.directory(),
+            );
+            let journal = store.load().unwrap();
+            let commit = journal.commit.as_deref().unwrap();
+            let tip = git::remote_tip(&SystemRunner, &state.root, endpoint, "main")
+                .unwrap()
+                .unwrap();
+            if failed.is_none() {
+                assert!(matches!(result, Err(WorkflowError::Build(_))));
+                assert_eq!(
+                    journal.recovery_from,
+                    Some(Phase::RevisionValidationStarted)
+                );
+                assert_eq!(tip, state.head);
+                assert!(journal.publish().unwrap().revision.is_none());
+            } else if failed == Some(Phase::RevisionValidationStarted) {
+                assert!(matches!(result, Err(WorkflowError::Journal(_))));
+                assert_eq!(journal.phase, Phase::Committed);
+                assert_eq!(tip, state.head);
+                assert!(journal.publish().unwrap().revision.is_none());
+            } else {
+                assert!(matches!(result, Err(WorkflowError::Journal(_))));
+                assert_eq!(
+                    journal.phase,
+                    if failed == Some(Phase::Pushed) {
+                        Phase::PushStarted
+                    } else {
+                        Phase::Pushed
+                    }
+                );
+                assert_eq!(tip, commit);
+                assert_eq!(
+                    journal.publish().unwrap().revision.as_ref().unwrap().commit,
+                    commit
+                );
+            }
+            assert_eq!(
+                git::git_text(&SystemRunner, &state.root, ["rev-parse", "HEAD"]).unwrap(),
+                commit
+            );
+            let resume_state = git::preflight_resume(&SystemRunner, &state.root, &journal).unwrap();
+            let resumed = resume(&fake, &store, &resume_state, &paths);
+            if matches!(
+                failed,
+                Some(Phase::RevisionValidationStarted | Phase::Completed)
+            ) {
+                assert!(resumed.unwrap().contains("pushed to"));
+                assert!(!store.exists());
+                let retired = JournalStore::new(
+                    state_dir
+                        .path()
+                        .join(format!("retired-{}", journal.transaction_id)),
+                );
+                let completed = retired.load().unwrap();
+                assert_eq!(completed.push_receipt.as_deref(), Some(commit));
+                assert_eq!(
+                    git::remote_tip(&SystemRunner, &state.root, endpoint, "main")
+                        .unwrap()
+                        .as_deref(),
+                    Some(commit)
+                );
+            } else {
+                assert_eq!(resumed.unwrap_err().exit_code(), 9);
+                assert_eq!(store.load().unwrap(), journal);
+            }
+            let calls = fake.calls.borrow();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.program == "git" && call.args[0] == "push")
+                    .count(),
+                usize::from(failed.is_some())
+            );
+            assert!(!calls.iter().any(|call| call.program == "sudo"));
+        }
     }
 
     #[test]
@@ -1531,15 +2070,22 @@ mod tests {
         let mut journal = store
             .create(
                 JournalStart {
+                    operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
                     host: "host".into(),
                     branch: state.branch.clone(),
                     upstream: state.upstream.clone(),
                     original_system: checked_system(&paths).unwrap(),
-                    original_index: None,
-                    repository_id: None,
-                    original_lock_id: None,
+                    original_index: Some(
+                        git::safety_snapshot(&SystemRunner, &state.root)
+                            .unwrap()
+                            .index_hash,
+                    ),
+                    repository_id: Some(directory_identity(state.root.join(".git")).unwrap()),
+                    original_lock_id: Some(FileIdentity::from(
+                        &fs::metadata(state.root.join("flake.lock")).unwrap(),
+                    )),
                     flags: RequestedFlags {
                         inputs: Vec::new(),
                         build_only: false,
@@ -1552,7 +2098,15 @@ mod tests {
             )
             .unwrap();
         store.transition(&mut journal, Phase::BuildStarted).unwrap();
+        journal.built_closure = Some(fake.closure.clone());
         store.transition(&mut journal, Phase::Built).unwrap();
+        let original_id = journal.original_lock_id.clone().unwrap();
+        let mut candidate_id = original_id.clone();
+        candidate_id.inode += 1;
+        journal.exchange = Some(LockExchange {
+            original: original_id,
+            candidate: candidate_id,
+        });
         store
             .transition(&mut journal, Phase::LockInstallStarted)
             .unwrap();
@@ -1589,6 +2143,7 @@ mod tests {
         let journal = store
             .create(
                 JournalStart {
+                    operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
                     host: "host".into(),
@@ -1597,7 +2152,9 @@ mod tests {
                     original_system: checked_system(&paths).unwrap(),
                     original_index: Some(baseline.index_hash.clone()),
                     repository_id: Some(directory_identity(&git_dir).unwrap()),
-                    original_lock_id: None,
+                    original_lock_id: Some(FileIdentity::from(
+                        &fs::metadata(state.root.join("flake.lock")).unwrap(),
+                    )),
                     flags: RequestedFlags {
                         inputs: vec![],
                         build_only: false,
@@ -1657,15 +2214,22 @@ mod tests {
         store
             .create(
                 JournalStart {
+                    operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
                     host: "host".into(),
                     branch: state.branch.clone(),
                     upstream: state.upstream.clone(),
                     original_system: checked_system(&paths).unwrap(),
-                    original_index: None,
-                    repository_id: None,
-                    original_lock_id: None,
+                    original_index: Some(
+                        git::safety_snapshot(&SystemRunner, &state.root)
+                            .unwrap()
+                            .index_hash,
+                    ),
+                    repository_id: Some(directory_identity(state.root.join(".git")).unwrap()),
+                    original_lock_id: Some(FileIdentity::from(
+                        &fs::metadata(state.root.join("flake.lock")).unwrap(),
+                    )),
                     flags: RequestedFlags {
                         inputs: Vec::new(),
                         build_only: false,
@@ -1704,15 +2268,22 @@ mod tests {
         let mut journal = store
             .create(
                 JournalStart {
+                    operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
                     host: "host".into(),
                     branch: state.branch.clone(),
                     upstream: state.upstream.clone(),
                     original_system: checked_system(&paths).unwrap(),
-                    original_index: None,
-                    repository_id: None,
-                    original_lock_id: None,
+                    original_index: Some(
+                        git::safety_snapshot(&SystemRunner, &state.root)
+                            .unwrap()
+                            .index_hash,
+                    ),
+                    repository_id: Some(directory_identity(state.root.join(".git")).unwrap()),
+                    original_lock_id: Some(FileIdentity::from(
+                        &fs::metadata(state.root.join("flake.lock")).unwrap(),
+                    )),
                     flags: RequestedFlags {
                         inputs: Vec::new(),
                         build_only: false,
@@ -1725,7 +2296,15 @@ mod tests {
             )
             .unwrap();
         store.transition(&mut journal, Phase::BuildStarted).unwrap();
+        journal.built_closure = Some(fake.closure.clone());
         store.transition(&mut journal, Phase::Built).unwrap();
+        let original_id = journal.original_lock_id.clone().unwrap();
+        let mut candidate_id = original_id.clone();
+        candidate_id.inode += 1;
+        journal.exchange = Some(LockExchange {
+            original: original_id,
+            candidate: candidate_id,
+        });
         store
             .transition(&mut journal, Phase::LockInstallStarted)
             .unwrap();
@@ -2266,6 +2845,7 @@ mod tests {
         let mut journal = seed
             .create(
                 JournalStart {
+                    operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
                     host: "host".into(),
@@ -2273,8 +2853,10 @@ mod tests {
                     upstream: None,
                     original_system: old_system,
                     original_index: Some(baseline.index_hash),
-                    repository_id: None,
-                    original_lock_id: None,
+                    repository_id: Some(directory_identity(state.root.join(".git")).unwrap()),
+                    original_lock_id: Some(FileIdentity::from(
+                        &fs::metadata(state.root.join("flake.lock")).unwrap(),
+                    )),
                     flags: RequestedFlags {
                         inputs: vec![],
                         build_only: false,
@@ -2412,6 +2994,7 @@ mod tests {
         let mut journal = store
             .create(
                 JournalStart {
+                    operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
                     host: "host".into(),
@@ -2419,8 +3002,10 @@ mod tests {
                     upstream: None,
                     original_system: checked_system(&paths).unwrap(),
                     original_index: Some(baseline.index_hash),
-                    repository_id: None,
-                    original_lock_id: None,
+                    repository_id: Some(directory_identity(state.root.join(".git")).unwrap()),
+                    original_lock_id: Some(FileIdentity::from(
+                        &fs::metadata(state.root.join("flake.lock")).unwrap(),
+                    )),
                     flags: RequestedFlags {
                         inputs: vec![],
                         build_only: false,
@@ -2440,7 +3025,7 @@ mod tests {
             runner: &fake,
             store: &store,
             state: &state,
-            paths: &paths,
+            paths: Some(&paths),
             journal,
         };
         tx.install().unwrap();

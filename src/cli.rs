@@ -4,16 +4,16 @@ use clap::{ArgGroup, Parser};
 
 #[derive(Debug, Clone, Parser)]
 #[command(version, about = "Safely update a Git-managed NixOS flake")]
-#[command(group(ArgGroup::new("mode").args(["check", "dry_run", "build_only", "list_hosts", "resume"]).multiple(false)))]
+#[command(group(ArgGroup::new("mode").args(["check", "dry_run", "build_only", "list_hosts", "publish", "resume"]).multiple(false)))]
 pub struct Cli {
     /// Flake directory
     #[arg(long, default_value = "/etc/nixos")]
     pub flake: PathBuf,
-    /// Select a NixOS configuration (repeatable with --build-only)
+    /// Select a NixOS configuration (repeatable with --build-only or --publish)
     #[arg(long = "host", value_name = "NAME")]
     pub hosts: Vec<String>,
-    /// Build every configuration in the candidate (requires --build-only)
-    #[arg(long, requires = "build_only", conflicts_with = "hosts")]
+    /// Build every candidate configuration with --build-only or --publish
+    #[arg(long, conflicts_with = "hosts")]
     pub all_hosts: bool,
     /// Update only this input; may be repeated
     #[arg(long = "input", value_name = "NAME", action = clap::ArgAction::Append)]
@@ -30,6 +30,9 @@ pub struct Cli {
     /// List configurations in the committed flake using its existing lock
     #[arg(long)]
     pub list_hosts: bool,
+    /// Validate selected configurations and commit the lock for publication
+    #[arg(long, conflicts_with = "no_commit")]
+    pub publish: bool,
     /// Activate without committing; also disables pushing
     #[arg(long = "no-commit")]
     pub no_commit: bool,
@@ -51,6 +54,7 @@ pub enum Mode {
     DryRun,
     BuildOnly,
     ListHosts,
+    Publish,
     Resume,
 }
 
@@ -64,6 +68,8 @@ impl Cli {
             Mode::BuildOnly
         } else if self.list_hosts {
             Mode::ListHosts
+        } else if self.publish {
+            Mode::Publish
         } else if self.resume {
             Mode::Resume
         } else {
@@ -72,10 +78,10 @@ impl Cli {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.mode() != Mode::Update && (self.no_commit || self.no_push || self.push) {
-            return Err(
-                "--no-commit, --no-push and --push apply only to the normal update mode".into(),
-            );
+        if !matches!(self.mode(), Mode::Update | Mode::Publish)
+            && (self.no_commit || self.no_push || self.push)
+        {
+            return Err("Git options apply only to update or publish".into());
         }
         if matches!(self.mode(), Mode::ListHosts | Mode::Resume) && !self.inputs.is_empty() {
             return Err("--input has no effect with --list-hosts or --resume".into());
@@ -90,8 +96,15 @@ impl Cli {
         {
             return Err("--host has no effect with --check, --list-hosts or --resume".into());
         }
-        if self.hosts.len() > 1 && self.mode() != Mode::BuildOnly {
-            return Err("repeating --host requires --build-only".into());
+        if (self.hosts.len() > 1 || self.all_hosts)
+            && !matches!(self.mode(), Mode::BuildOnly | Mode::Publish)
+        {
+            return Err(
+                "repeating --host or using --all-hosts requires --build-only or --publish".into(),
+            );
+        }
+        if self.mode() == Mode::Publish && self.hosts.is_empty() && !self.all_hosts {
+            return Err("--publish requires --host or --all-hosts".into());
         }
         for host in &self.hosts {
             if !valid_host_name(host) {
@@ -102,7 +115,10 @@ impl Cli {
     }
 
     pub fn pushes(&self) -> bool {
-        self.push && !self.no_push && !self.no_commit && self.mode() == Mode::Update
+        self.push
+            && !self.no_push
+            && !self.no_commit
+            && matches!(self.mode(), Mode::Update | Mode::Publish)
     }
 }
 
@@ -191,5 +207,26 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn publish_requires_a_selection_and_allows_opt_in_push() {
+        assert!(
+            Cli::try_parse_from(["nixos-update", "--publish"])
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["nixos-update", "--publish", "--host", "web", "--no-commit"])
+                .is_err()
+        );
+        let local = Cli::try_parse_from(["nixos-update", "--publish", "--all-hosts"]).unwrap();
+        assert!(local.validate().is_ok());
+        assert!(!local.pushes());
+        let push =
+            Cli::try_parse_from(["nixos-update", "--publish", "--host", "web", "--push"]).unwrap();
+        assert!(push.validate().is_ok());
+        assert!(push.pushes());
     }
 }

@@ -245,7 +245,7 @@ pub fn preflight_resume<R: CommandRunner>(
         journal.phase
     };
     use crate::transaction::Phase;
-    let is_pre_activation = matches!(
+    let original_head_required = matches!(
         phase,
         Phase::Prepared
             | Phase::LockInstallStarted
@@ -279,10 +279,10 @@ pub fn preflight_resume<R: CommandRunner>(
         ],
     )?;
     let is_original_head = head == journal.original_head;
-    let expected_status: &[u8] = if is_pre_activation {
+    let expected_status: &[u8] = if original_head_required {
         if !is_original_head {
             return Err(PreflightError::Git(
-                "HEAD changed before activation was recorded".into(),
+                "HEAD changed before the transaction reached its commit phase".into(),
             ));
         }
         if lock_is_original {
