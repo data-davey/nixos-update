@@ -68,7 +68,7 @@ NixOS installations.
 | Subtest | Assertions |
 | --- | --- |
 | Prepare test environment | Initialise the profile and repositories, publish the first upstream change and install the wrapper. |
-| Build only preserves the live system | The command succeeds without changing the live lock hash or current-system link. |
+| Discovery and multi-host build-only preserve the live system | List both committed keys and build both candidate targets. Verify the live lock, index, refs and system links stay intact. |
 | Recover from interruption after build | Resume the built transaction, verify activation and push, and check the first updated marker. |
 | Publish a second upstream update | Commit and publish a distinct marker for the next transaction. |
 | Recover from interruption after activation | Resume without reporting another build or activation; verify the active closure remains unchanged and the second marker is present. |

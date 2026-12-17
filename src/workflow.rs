@@ -133,7 +133,6 @@ pub fn run_update<R: CommandRunner>(
     )
     .map_err(WorkflowError::Preflight)?;
     let store = JournalStore::new(transaction_directory);
-    let candidate_lock = fs::read(&candidate.path)?;
     let journal = store.create(
         JournalStart {
             repository: git_state.root.clone(),
@@ -153,7 +152,7 @@ pub fn run_update<R: CommandRunner>(
             },
         },
         &original_lock,
-        &candidate_lock,
+        candidate.lock(),
     )?;
     let mut tx = Transaction {
         runner,
@@ -164,14 +163,7 @@ pub fn run_update<R: CommandRunner>(
     };
     tx.transition(Phase::BuildStarted)?;
     let root = store.directory().join("built-system");
-    let build = nix::build_candidate(
-        runner,
-        &git_state.root,
-        &baseline.head,
-        host,
-        store.candidate_lock_path(),
-        Some(&root),
-    );
+    let build = nix::build_candidate(runner, candidate, host, &root);
     let closure = match build.and_then(|closure| {
         validate_closure(runner, system_paths, &closure, &root)?;
         Ok(closure)
@@ -862,7 +854,7 @@ fn validate_closure<R: CommandRunner>(
     closure: &Path,
     root: &Path,
 ) -> Result<(), BuildError> {
-    if !nix::is_system_closure(closure) || fs::canonicalize(root).ok().as_deref() != Some(closure) {
+    if !nix::is_rooted_system_closure(closure, root) {
         return Err(BuildError::InvalidOutput);
     }
     if paths != &SystemPaths::default() {
@@ -875,19 +867,7 @@ fn validate_closure<R: CommandRunner>(
     {
         return Err(BuildError::InvalidOutput);
     }
-    let result = runner
-        .run(
-            &CommandSpec::new("nix")
-                .args(["path-info", "--store", "daemon"])
-                .args([closure.as_os_str()]),
-        )
-        .map_err(BuildError::from_runner)?;
-    if result.code != Some(0)
-        || String::from_utf8_lossy(&result.stdout).trim() != closure.to_string_lossy()
-    {
-        return Err(BuildError::InvalidOutput);
-    }
-    Ok(())
+    nix::verify_registered_closure(runner, closure, Some("daemon"))
 }
 
 fn directory_identity(endpoint: impl AsRef<Path>) -> io::Result<FileIdentity> {
@@ -1313,7 +1293,8 @@ mod tests {
             commit_then_fail: Cell::new(false),
             calls: RefCell::new(Vec::new()),
         };
-        let candidate = nix::resolve(&fake, &state.root, &[]).unwrap();
+        let source = nix::materialize(&fake, &state.root, &baseline.head).unwrap();
+        let candidate = nix::resolve(&fake, source, &[]).unwrap();
         let cli = Cli::try_parse_from([
             "nixos-update",
             "--flake",
@@ -1413,7 +1394,16 @@ mod tests {
             git::git_text(&SystemRunner, repo.path(), ["rev-parse", "HEAD"]).unwrap(),
             state.head
         );
-        assert!(!fake.calls.borrow().iter().any(|call| {
+        let calls = fake.calls.borrow();
+        let nix_sources: Vec<_> = calls
+            .iter()
+            .filter(|call| call.program == "nix")
+            .map(|call| call.cwd.as_ref().unwrap())
+            .collect();
+        assert_eq!(nix_sources.len(), 2);
+        assert_eq!(nix_sources[0], nix_sources[1]);
+        assert_ne!(nix_sources[0], &state.root);
+        assert!(!calls.iter().any(|call| {
             call.args
                 .iter()
                 .any(|arg| arg == "push" || arg == "ls-remote")
@@ -1588,6 +1578,75 @@ mod tests {
                 .any(|call| call.program == "sudo"),
             "pre-activation recovery must never invoke activation"
         );
+    }
+
+    #[test]
+    fn shared_git_directory_blocks_update_and_resume() {
+        let (_repo, state_dir, _system, _, state, baseline, candidate, _, paths, _, _, original) =
+            setup(false);
+        let store = JournalStore::new(state_dir.path().join("active"));
+        let git_dir = state.root.join(".git");
+        let journal = store
+            .create(
+                JournalStart {
+                    repository: state.root.clone(),
+                    original_head: state.head.clone(),
+                    host: "host".into(),
+                    branch: state.branch.clone(),
+                    upstream: None,
+                    original_system: checked_system(&paths).unwrap(),
+                    original_index: Some(baseline.index_hash.clone()),
+                    repository_id: Some(directory_identity(&git_dir).unwrap()),
+                    original_lock_id: None,
+                    flags: RequestedFlags {
+                        inputs: vec![],
+                        build_only: false,
+                        no_commit: true,
+                        no_push: true,
+                    },
+                },
+                &original,
+                candidate.lock(),
+            )
+            .unwrap();
+
+        // Share refs and objects while retaining a real checkout-local .git
+        // directory with its own HEAD and index.
+        let common = state_dir.path().join("common.git");
+        fs::rename(&git_dir, &common).unwrap();
+        fs::create_dir(&git_dir).unwrap();
+        for name in ["HEAD", "index"] {
+            fs::copy(common.join(name), git_dir.join(name)).unwrap();
+        }
+        fs::write(git_dir.join("commondir"), format!("{}\n", common.display())).unwrap();
+        assert_eq!(
+            git::git_text(&SystemRunner, &state.root, ["status", "--porcelain"]).unwrap(),
+            ""
+        );
+
+        for result in [
+            preflight(&SystemRunner, &state.root, true, false),
+            git::preflight_resume(&SystemRunner, &state.root, &journal),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported Git layout")
+            );
+        }
+        assert!(
+            git::revalidate(
+                &SystemRunner,
+                &state.root,
+                &baseline,
+                &baseline.original_lock_hash,
+                false,
+            )
+            .is_err()
+        );
+        assert_eq!(store.load().unwrap(), journal);
+        assert_eq!(fs::read(state.root.join("flake.lock")).unwrap(), original);
     }
 
     #[test]
@@ -1895,7 +1954,7 @@ mod tests {
         assert_eq!(fs::canonicalize(&paths.current_system).unwrap(), new);
         assert_eq!(
             fs::read(repo.path().join("flake.lock")).unwrap(),
-            fs::read(&candidate.path).unwrap()
+            candidate.lock()
         );
         let journal = JournalStore::new(state_dir.path().join("active"))
             .load()
@@ -2224,7 +2283,7 @@ mod tests {
                     },
                 },
                 &original,
-                &fs::read(&candidate.path).unwrap(),
+                candidate.lock(),
             )
             .unwrap();
         seed.transition(&mut journal, Phase::BuildStarted).unwrap();

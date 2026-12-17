@@ -9,13 +9,22 @@ def test_build_only():
         set -eux
 
         LOCK_BEFORE=$(sha256sum /home/updater/target/flake.lock)
+        INDEX_BEFORE=$(sha256sum /home/updater/target/.git/index)
+        REFS_BEFORE=$(su - updater -c 'git -C /home/updater/target show-ref')
         SYSTEM_BEFORE=$(readlink /run/current-system)
+        PROFILE_BEFORE=$(readlink /nix/var/nix/profiles/system)
 
+        HOSTS=$(su - updater -c 'nixos-update --flake /home/updater/target --list-hosts')
+        test "$HOSTS" = "$(printf 'vm\nvm.peer\n')"
         su - updater -c \
-          'nixos-update --flake /home/updater/target --host vm --build-only --input test-input'
+          'nixos-update --flake /home/updater/target --build-only --all-hosts --input test-input' \
+          | grep -Fx 'Build-only: verified vm, vm.peer.'
 
         test "$LOCK_BEFORE" = "$(sha256sum /home/updater/target/flake.lock)"
+        test "$INDEX_BEFORE" = "$(sha256sum /home/updater/target/.git/index)"
+        test "$REFS_BEFORE" = "$(su - updater -c 'git -C /home/updater/target show-ref')"
         test "$SYSTEM_BEFORE" = "$(readlink /run/current-system)"
+        test "$PROFILE_BEFORE" = "$(readlink /nix/var/nix/profiles/system)"
     """)
 
 
@@ -131,7 +140,7 @@ with subtest("Prepare test environment"):
     setup_environment()
 
 # Execute the integration test scenarios.
-with subtest("Build only preserves the live system"):
+with subtest("Discovery and multi-host build-only preserve the live system"):
     test_build_only()
 
 with subtest("Recover from interruption after build"):

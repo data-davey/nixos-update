@@ -13,11 +13,13 @@ Initial target: a local NixOS workstation with `/etc/nixos`, a tracked `flake.ni
 ```text
 nixos-update [OPTIONS]
   --flake PATH          Flake directory (default /etc/nixos)
-  --host NAME           NixOS configuration (default local hostname)
+  --host NAME           NixOS configuration (default local hostname, repeatable in build-only)
+  --all-hosts           Select every candidate configuration in build-only
   --input NAME          Update only this input; repeatable
   --check               Check for input changes; no live lock mutation
   --dry-run             Preview candidate changes and intended operations
-  --build-only          Build candidate without activation, commit or push
+  --list-hosts          List configurations in the committed flake with its existing lock
+  --build-only          Build selected configurations without activation, commit or push
   --no-commit           Activate without committing or pushing
   --push                Activate, commit and push to a supported upstream
   --no-push             Activate and commit locally (the default)
@@ -26,7 +28,7 @@ nixos-update [OPTIONS]
   --version
 ```
 
-Default: update all inputs, activate and commit locally without pushing. `--push` is opt-in, conflicts with `--no-commit` and `--no-push`, and is accepted only in normal update mode. The journal retains the original push decision on resume. `--check`, `--dry-run`, `--build-only`, and `--resume` are mutually exclusive. Reject options that have no meaningful effect in the selected mode (e.g. --input with --resume). Check and dry-run may fetch upstream metadata and write Nix caches; neither changes the live lock, Git index, refs, working tree or running system. Dry-run is a plan, not proof that a build will succeed. Build-only may populate the Nix store but does not change the live lock, system profile or Git state. No interactive confirmation by default; allow native sudo/Git authentication prompts in a terminal. Never bypass authentication.
+Default: update all inputs, activate and commit locally without pushing. `--push` is opt-in, conflicts with `--no-commit` and `--no-push`, and is accepted only in normal update mode. The journal retains the original push decision on resume. `--check`, `--dry-run`, `--list-hosts`, `--build-only`, and `--resume` are mutually exclusive. Reject options that have no effect in the selected mode. Allow repeated `--host` or `--all-hosts` only in build-only. The two selectors conflict. Discovery, check, dry-run and build-only may fetch inputs or populate Nix caches and the store. They leave the live lock, Git index, refs, working tree and profiles intact. Allow native sudo and Git authentication prompts in a terminal.
 
 Exit codes: 0 success (including no changes), 2 invalid arguments/configuration, 3 failed preflight, 4 input resolution failure, 5 build failure, 6 activation failure, 7 commit failure, 8 push failure, 9 recovery or concurrency conflict. In check mode report available updates in text; do not treat them as failures.
 
@@ -53,6 +55,8 @@ Display old/new revision abbreviations where applicable. If unchanged, exit succ
 ### 4.2 Build and activate
 
 Both build modes evaluate a private Git materialisation of the original commit with the candidate bytes at the actual `flake.lock` path. Preserve the supported Git-source metadata and test equivalence against a disposable live candidate. Reject mutable external inputs and unproven relative-input layouts. Use pure locked evaluation with no implicit lock-file updates or flake configuration changes. Build-only leaves the live repository and system untouched.
+
+`--list-hosts` enumerates the keys of the exact top-level `nixosConfigurations` output using the verified committed source and its existing lock. Discovery skips input resolution and does not force individual configuration values. For changed inputs, build-only discovers keys in the candidate, validates the complete selection before building, and checks every selected system sequentially using the same source and lock. Treat dotted names as single keys. Reject unknown and unsupported names and empty all-host selections. Verify each rooted output against the configured local Nix store without invoking target binaries. Report verified, failed and unbuilt hosts as applicable. An unchanged-input result makes no host validation claim.
 
 In normal mode, build, verify and root the exact local-store closure before touching the live lock. Revalidate the original Git, lock and system baseline, then install the candidate by preserving exchange on a supported filesystem. Verify both sides and retain the displaced file. A build failure leaves the original live lock untouched. After install intent, conflicting or uncertain state requires reconciliation. There is no automatic restore write.
 
@@ -132,7 +136,7 @@ Implement incrementally: CLI/runner and Git preflight; candidate resolution/diff
 
 ## 10. Non-goals / future work
 
-No multi-host fleet deployment, automatic scheduling, package-level updates, automatic merge/rebase, unattended privilege escalation, remote builders management, automatic reboot, automatic health-check rollback or GUI in v0.1. Future features may include JSON output, configurable health checks and multi-host workflows, but must not expand MVP scope implicitly.
+No multi-host fleet deployment or coordinated publication, automatic scheduling, package-level updates, automatic merge/rebase, unattended privilege escalation, remote builders management, automatic reboot, automatic health-check rollback or GUI in v0.1.
 
 ## 11. Definition of done
 

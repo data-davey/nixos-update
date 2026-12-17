@@ -77,6 +77,7 @@ pub fn revalidate<R: CommandRunner>(
     expected_lock_hash: &str,
     lock_may_be_modified: bool,
 ) -> Result<(), RevalidationError> {
+    verify_git_directory(runner, root)?;
     let head = git_text(runner, root, ["rev-parse", "HEAD"])?;
     let branch = current_branch(runner, root)?;
     let index = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
@@ -136,6 +137,7 @@ pub fn preflight<R: CommandRunner>(
             "inherited Git environment overrides are unsupported".into(),
         ));
     }
+    verify_git_directory(runner, &root)?;
     let git_root = git_path(runner, &root, ["rev-parse", "--show-toplevel"])?;
     let canonical_git_root =
         fs::canonicalize(git_root).map_err(|e| PreflightError::Git(e.to_string()))?;
@@ -207,6 +209,7 @@ pub fn preflight_resume<R: CommandRunner>(
             "inherited Git environment overrides are unsupported".into(),
         ));
     }
+    verify_git_directory(runner, &root)?;
     let git_root = git_path(runner, &root, ["rev-parse", "--show-toplevel"])?;
     let canonical_git_root =
         fs::canonicalize(git_root).map_err(|e| PreflightError::Git(e.to_string()))?;
@@ -534,19 +537,29 @@ fn has_git_overrides(push: bool) -> bool {
     })
 }
 
+fn verify_git_directory<R: CommandRunner>(runner: &R, root: &Path) -> Result<(), PreflightError> {
+    let git_dir = root.join(".git");
+    if !fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_dir()) {
+        return Err(unsupported_source());
+    }
+    for flag in ["--git-dir", "--git-common-dir"] {
+        let actual = git_path(runner, root, ["rev-parse", "--path-format=absolute", flag])?;
+        if !fs::canonicalize(actual).is_ok_and(|path| path == git_dir) {
+            return Err(unsupported_source());
+        }
+    }
+    match git_dir.join("commondir").symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(unsupported_source()),
+    }
+}
+
 fn verify_source<R: CommandRunner>(
     runner: &R,
     root: &Path,
     allow_lock: bool,
 ) -> Result<(), PreflightError> {
-    let unsupported = || {
-        PreflightError::Git(
-            "unsupported Git layout, index entry, operation or source conversion".into(),
-        )
-    };
-    if !fs::symlink_metadata(root.join(".git")).is_ok_and(|m| m.is_dir()) {
-        return Err(unsupported());
-    }
+    let git_dir = root.join(".git");
     for name in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -562,8 +575,9 @@ fn verify_source<R: CommandRunner>(
         "shallow",
         "info/grafts",
     ] {
-        if root.join(".git").join(name).symlink_metadata().is_ok() {
-            return Err(unsupported());
+        match git_dir.join(name).symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(unsupported_source()),
         }
     }
     if optional_git_text(
@@ -586,7 +600,7 @@ fn verify_source<R: CommandRunner>(
         || optional_git_text(runner, root, ["config", "--bool", "--get", "core.autocrlf"])?
             .is_some_and(|v| v != "false")
     {
-        return Err(unsupported());
+        return Err(unsupported_source());
     }
     if !git_bytes(
         runner,
@@ -595,7 +609,7 @@ fn verify_source<R: CommandRunner>(
     )?
     .is_empty()
     {
-        return Err(unsupported());
+        return Err(unsupported_source());
     }
     let tags = git_bytes(runner, root, ["ls-files", "-v", "-z"])?;
     if tags
@@ -603,39 +617,32 @@ fn verify_source<R: CommandRunner>(
         .filter(|entry| !entry.is_empty())
         .any(|entry| !entry.starts_with(b"H "))
     {
-        return Err(unsupported());
+        return Err(unsupported_source());
     }
     let entries = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
     for entry in entries.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let entry = std::str::from_utf8(entry).map_err(|_| unsupported())?;
-        let (fields, name) = entry.split_once('\t').ok_or_else(unsupported)?;
+        let entry = std::str::from_utf8(entry).map_err(|_| unsupported_source())?;
+        let (fields, name) = entry.split_once('\t').ok_or_else(unsupported_source)?;
         let mut fields = fields.split(' ');
-        let mode = fields.next().ok_or_else(unsupported)?;
-        let oid = fields.next().ok_or_else(unsupported)?;
+        let mode = fields.next().ok_or_else(unsupported_source)?;
+        let oid = fields.next().ok_or_else(unsupported_source)?;
         if !matches!(mode, "100644" | "100755")
             || fields.next() != Some("0")
             || name
                 .split('/')
                 .any(|part| matches!(part, "" | "." | ".." | ".gitattributes"))
         {
-            return Err(unsupported());
+            return Err(unsupported_source());
         }
         let path = root.join(name);
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
             || !fs::canonicalize(&path).is_ok_and(|canonical| canonical == path)
         {
-            return Err(unsupported());
-        }
-        if allow_lock && name == "flake.lock" {
-            continue;
-        }
-        let actual = git_text(runner, root, ["hash-object", "--no-filters", "--", name])?;
-        if actual != oid {
-            return Err(PreflightError::Dirty);
+            return Err(unsupported_source());
         }
         use std::os::unix::fs::PermissionsExt;
         let executable = fs::metadata(&path)
-            .map_err(|_| unsupported())?
+            .map_err(|_| unsupported_source())?
             .permissions()
             .mode()
             & 0o100
@@ -643,6 +650,38 @@ fn verify_source<R: CommandRunner>(
         if executable != (mode == "100755") {
             return Err(PreflightError::Dirty);
         }
+        if !(allow_lock && name == "flake.lock")
+            && git_text(runner, root, ["hash-object", "--no-filters", "--", name])? != oid
+        {
+            return Err(PreflightError::Dirty);
+        }
+    }
+    Ok(())
+}
+
+fn unsupported_source() -> PreflightError {
+    PreflightError::Git(
+        "unsupported Git layout, index entry, operation or source conversion".into(),
+    )
+}
+
+pub fn verify_private_source<R: CommandRunner>(
+    runner: &R,
+    root: &Path,
+    head: &str,
+    allow_lock: bool,
+) -> Result<(), PreflightError> {
+    verify_git_directory(runner, root)?;
+    verify_source(runner, root, allow_lock)?;
+    if git_text(runner, root, ["rev-parse", "HEAD"])? != head
+        || !git_bytes(
+            runner,
+            root,
+            ["diff-index", "--cached", "--name-only", "-z", head, "--"],
+        )?
+        .is_empty()
+    {
+        return Err(PreflightError::Dirty);
     }
     Ok(())
 }
@@ -656,11 +695,15 @@ mod tests {
     #[test]
     fn preflight_rejects_dirty_tree_before_branch_checks() {
         let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().canonicalize().unwrap().join(".git");
+        fs::create_dir(&git_dir).unwrap();
         fs::write(dir.path().join("flake.nix"), "{}").unwrap();
         fs::write(dir.path().join("flake.lock"), "{}").unwrap();
-        // The first response emulates a repository root; status reports an untracked file.
-        let root = format!("{}\n", dir.path().display());
+        let root = format!("{}\n", dir.path().canonicalize().unwrap().display());
+        let git_dir = format!("{}\n", git_dir.display());
         let fake = FakeQueue(RefCell::new(VecDeque::from([
+            git_dir.clone(),
+            git_dir,
             root,
             "flake.nix".into(),
             "flake.lock".into(),

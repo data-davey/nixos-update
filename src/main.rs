@@ -155,12 +155,14 @@ fn run(cli: Cli) -> i32 {
         eprintln!("Git changed during preflight");
         return 9;
     }
-    println!(
-        "Preflight passed for {:?}: {} (HEAD {})",
-        cli.mode(),
-        state.root.display(),
-        &state.head[..state.head.len().min(12)]
-    );
+    if cli.mode() != cli::Mode::ListHosts {
+        println!(
+            "Preflight passed for {:?}: {} (HEAD {})",
+            cli.mode(),
+            state.root.display(),
+            &state.head[..state.head.len().min(12)]
+        );
+    }
     let source = match nix::materialize(&runner, &state.root, &baseline.head) {
         Ok(source) => source,
         Err(error) => {
@@ -168,7 +170,37 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     };
-    let candidate = match nix::resolve(&runner, &source.path().join("source"), &cli.inputs) {
+    if cli.mode() == cli::Mode::ListHosts {
+        let hosts = match source.list_hosts(&runner) {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                eprintln!("host discovery failed: {error}");
+                return 3;
+            }
+        };
+        if let Err(error) = git::revalidate(
+            &runner,
+            &state.root,
+            &baseline,
+            &baseline.original_lock_hash,
+            false,
+        ) {
+            eprintln!("concurrency conflict after host discovery: {error}");
+            return 9;
+        }
+        if hosts.is_empty() {
+            eprintln!("No NixOS configurations");
+        }
+        for host in hosts {
+            if cli::valid_host_name(&host) {
+                println!("{host}");
+            } else {
+                println!("{host:?} (unsupported host name)");
+            }
+        }
+        return 0;
+    }
+    let candidate = match nix::resolve(&runner, source, &cli.inputs) {
         Ok(candidate) => candidate,
         Err(error) => {
             eprintln!("input resolution failed: {error}");
@@ -219,47 +251,7 @@ fn run(cli: Cli) -> i32 {
             );
             0
         }
-        cli::Mode::BuildOnly => {
-            let host = match selected_host(&cli, &runner) {
-                Ok(host) => host,
-                Err(error) => {
-                    eprintln!("configuration error: {error}");
-                    return 2;
-                }
-            };
-            println!("Target configuration: {}#{host}", state.root.display());
-            let closure = match nix::build_candidate(
-                &runner,
-                &state.root,
-                &baseline.head,
-                &host,
-                &candidate.path,
-                None,
-            ) {
-                Ok(path) => path,
-                Err(error) => {
-                    eprintln!("build failed: {error}");
-                    return 5;
-                }
-            };
-            if !nix::is_system_closure(&closure) {
-                eprintln!("build failed: Nix returned a missing or invalid system closure");
-                return 5;
-            }
-            if let Err(error) = git::revalidate(
-                &runner,
-                &state.root,
-                &baseline,
-                &baseline.original_lock_hash,
-                false,
-            ) {
-                eprintln!("concurrency conflict after build: {error}");
-                return 9;
-            }
-            println!("Build: successful ({})", closure.display());
-            println!("Build-only: live lock, Git state, and system profiles were not changed.");
-            0
-        }
+        cli::Mode::BuildOnly => build_only(&cli, &runner, &state, &baseline, &candidate),
         cli::Mode::Update => {
             let host = match selected_host(&cli, &runner) {
                 Ok(host) => host,
@@ -318,12 +310,102 @@ fn run(cli: Cli) -> i32 {
                 }
             }
         }
-        cli::Mode::Resume => unreachable!("resume is handled before normal preflight"),
+        cli::Mode::ListHosts | cli::Mode::Resume => unreachable!("mode already handled"),
     }
 }
 
+fn build_only<R: CommandRunner>(
+    cli: &Cli,
+    runner: &R,
+    state: &git::GitState,
+    baseline: &git::SafetySnapshot,
+    candidate: &nix::Candidate,
+) -> i32 {
+    let available = match candidate.list_hosts(runner) {
+        Ok(hosts) => hosts,
+        Err(error) => {
+            eprintln!("candidate host discovery failed: {error}");
+            return 5;
+        }
+    };
+    let hosts = match select_build_hosts(cli, runner, &available) {
+        Ok(hosts) => hosts,
+        Err(error) => {
+            eprintln!("configuration error: {error}");
+            return 2;
+        }
+    };
+    for (index, host) in hosts.iter().enumerate() {
+        println!("Target configuration: {}#{host}", state.root.display());
+        let root = candidate.build_root(index);
+        let result = nix::build_candidate(runner, candidate, host, &root).and_then(|closure| {
+            if !nix::is_rooted_system_closure(&closure, &root) {
+                return Err(nix::BuildError::InvalidClosure);
+            }
+            nix::verify_registered_closure(runner, &closure, None)?;
+            Ok(closure)
+        });
+        match result {
+            Ok(closure) => println!("Build: {host} successful ({})", closure.display()),
+            Err(error) => {
+                eprintln!("Build failed for {host}: {error}");
+                if index > 0 {
+                    eprintln!("Verified hosts: {}", hosts[..index].join(", "));
+                }
+                if index + 1 < hosts.len() {
+                    eprintln!("Unbuilt hosts: {}", hosts[index + 1..].join(", "));
+                }
+                return 5;
+            }
+        }
+    }
+    if let Err(error) = git::revalidate(
+        runner,
+        &state.root,
+        baseline,
+        &baseline.original_lock_hash,
+        false,
+    ) {
+        eprintln!("concurrency conflict after build: {error}");
+        return 9;
+    }
+    println!("Build-only: verified {}.", hosts.join(", "));
+    println!("Build-only: live lock, Git state, and system profiles were not changed.");
+    0
+}
+
+fn select_build_hosts<R: CommandRunner>(
+    cli: &Cli,
+    runner: &R,
+    available: &[String],
+) -> Result<Vec<String>, String> {
+    let mut hosts = if cli.all_hosts {
+        if available.is_empty() {
+            return Err("the candidate has no NixOS configurations".into());
+        }
+        available.to_vec()
+    } else if cli.hosts.is_empty() {
+        vec![selected_host(cli, runner)?]
+    } else {
+        cli.hosts.clone()
+    };
+    for host in &hosts {
+        if !cli::valid_host_name(host) {
+            return Err(format!("unsupported host name {host:?}"));
+        }
+        if available.binary_search(host).is_err() {
+            return Err(format!(
+                "unknown NixOS configuration {host:?} in the candidate"
+            ));
+        }
+    }
+    hosts.sort_unstable();
+    hosts.dedup();
+    Ok(hosts)
+}
+
 fn selected_host<R: CommandRunner>(cli: &Cli, runner: &R) -> Result<String, String> {
-    if let Some(host) = &cli.host {
+    if let Some(host) = cli.hosts.first() {
         return Ok(host.clone());
     }
     let output = runner

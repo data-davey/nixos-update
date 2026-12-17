@@ -104,7 +104,9 @@ of these guarantees.
 | --- | --- |
 | Check whether input updates are available | `nixos-update --check` |
 | Preview the changes and update plan | `nixos-update --dry-run` |
+| List configuration names from the committed flake | `nixos-update --list-hosts` |
 | Test whether the new system builds, without activating it | `nixos-update --build-only` |
+| Validate an input update across selected configurations | `nixos-update --build-only --host web --host db` |
 | Update, activate and commit locally | `nixos-update` |
 | Update just one input | `nixos-update --input nixpkgs` |
 | Activate but leave the lock uncommitted | `nixos-update --no-commit` |
@@ -116,10 +118,10 @@ configured upstream over SSH, HTTPS or a local Git transport.
 
 ## Is it right for you?
 
-The tool is intended for a **single NixOS machine with a clean, writable,
-Git-managed flake configuration**. It uses the installed Nix, Git and
-`nixos-rebuild` tools rather than replacing them. Run it as an ordinary user;
-only system activation requires sudo.
+Local activation runs on a NixOS machine with a clean, writable,
+Git-managed flake configuration. Discovery and build-only can validate a
+configuration checkout on a Linux machine with Nix and Git. Run as an
+ordinary user. System activation uses the installed `nixos-rebuild` and sudo.
 
 It is not a package-by-package updater, a fleet deployment tool, an
 unattended update service or an automatic rollback/health-check system.
@@ -213,11 +215,13 @@ Run the tool on the machine you intend to update. `--host` selects a flake outpu
 | Option | Behaviour |
 | --- | --- |
 | `--flake PATH` | Use this Git repository root. Defaults to `/etc/nixos`. |
-| `--host NAME` | Select `nixosConfigurations.<NAME>`. Defaults to the local hostname. |
+| `--host NAME` | Select `nixosConfigurations.<NAME>`. Defaults to the local hostname. Repeat with `--build-only` to select multiple configurations. |
+| `--all-hosts` | Select every NixOS configuration in the candidate. Requires `--build-only` and conflicts with `--host`. |
 | `--input NAME` | Update a locked input. Repeat to select multiple inputs. Use slash-separated names for nested inputs. Omit to update all inputs. |
 | `--check` | Report input changes, if any, without writing the live lock. |
 | `--dry-run` | Report input changes and, when there are changes, print the default update plan. It skips build and activation; the default plan does not push. |
-| `--build-only` | Build the candidate system without installing the lock, activating, committing, or pushing. The output path has no persistent GC root from this command. |
+| `--list-hosts` | List configuration names from the committed checkout using its existing lock. Skip input updates and builds. |
+| `--build-only` | Build the selected systems against one private candidate lock. Keep the live lock, system profiles and Git state intact. Output roots are temporary. |
 | `--no-commit` | Activate and leave the updated lock uncommitted. Also skips push. |
 | `--push` | Activate, commit, and push to the configured upstream branch using Git. |
 | `--no-push` | Activate and commit locally (explicit compatibility option; the default). |
@@ -225,19 +229,28 @@ Run the tool on the machine you intend to update. `--host` selects a flake outpu
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the installed version. |
 
-Choose at most one of `--check`, `--dry-run`, `--build-only`, and
-`--resume`. The three Git switches apply only to the normal update mode. `--push` conflicts with `--no-commit` and `--no-push`.
-`--host` is unavailable with `--check` and `--resume`, and `--input` is
-unavailable with `--resume`. A valid run with no input changes exits
+Choose at most one of `--check`, `--dry-run`, `--list-hosts`, `--build-only`,
+and `--resume`. The three Git switches apply only to the normal update mode. `--push` conflicts with `--no-commit` and `--no-push`.
+`--host` is unavailable with `--check`, `--list-hosts`, and `--resume`.
+`--input` is unavailable with `--list-hosts` and `--resume`. A valid run with no input changes exits
 successfully without building, activating, committing, or pushing. A
 successful `--check` also exits zero when changes are available. Preview
 and check can fetch input metadata and write to Nix caches.
+
+For changed inputs, build-only discovers configuration keys in the private
+candidate and verifies the selection before starting any build. Names can
+contain ASCII letters, digits, underscores, dots and hyphens. The command
+reports the hosts it verified and stops at the first failure. Nix chooses
+builders and substitutes using its configuration. An unchanged-input run
+reports the input result without validating any host.
 
 Additional examples (run independently from your configuration checkout):
 use `--input nixpkgs` only if your lock contains that input.
 
 ```sh
 nixos-update --flake . --input nixpkgs --build-only
+nixos-update --flake . --list-hosts
+nixos-update --flake . --build-only --all-hosts
 nixos-update --flake . --resume
 ```
 
