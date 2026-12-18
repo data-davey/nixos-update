@@ -62,6 +62,18 @@ def test_recovery(phase):
           test "$?" -eq 137
         fi
 
+        # Both the transaction and the candidate have durable receipts.
+        journal=/home/updater/.local/state/nixos-update/active/transaction.json
+        grep -F '"schema_version": 5' "$journal"
+        stage=$(find /home/updater/target/.git -maxdepth 1 -name 'nixos-update-*')
+        test "$(stat -c %a "$stage")" = 700
+        test "$(stat -c %d "$stage/displaced.lock")" = "$(stat -c %d /home/updater/target/flake.lock)"
+        if [ "$phase" = built ]; then
+          cmp "$stage/displaced.lock" /home/updater/.local/state/nixos-update/active/candidate.lock
+        else
+          cmp "$stage/displaced.lock" /home/updater/.local/state/nixos-update/active/original.lock
+        fi
+
         # Verify the interrupted transaction.
         grep -F "\"phase\": \"$phase\"" \
           /home/updater/.local/state/nixos-update/active/transaction.json
@@ -70,6 +82,21 @@ def test_recovery(phase):
           "git --git-dir=/home/updater/target.git rev-parse refs/heads/main")"
 
         CURRENT_BEFORE_RESUME=$(readlink -f /run/current-system)
+
+        # Interrupt the built transaction again after the exchange, before
+        # LockInstalled. Both inode identities must have traded names.
+        if [ "$phase" = built ]; then
+          original_id=$(stat -c '%d:%i' /home/updater/target/flake.lock)
+          candidate_id=$(stat -c '%d:%i' "$stage/displaced.lock")
+          if su - updater -c 'exec env PATH=/home/updater/interrupt-bin:$PATH NIXOS_UPDATE_VM_INTERRUPT_PHASE=lock_install_started nixos-update --resume --flake /home/updater/target'; then
+            exit 1
+          else
+            test "$?" -eq 137
+          fi
+          grep -F '"phase": "lock_install_started"' "$journal"
+          test "$(stat -c '%d:%i' "$stage/displaced.lock")" = "$original_id"
+          test "$(stat -c '%d:%i' /home/updater/target/flake.lock)" = "$candidate_id"
+        fi
 
         # Resume the interrupted transaction.
         su - updater -c \
@@ -110,6 +137,9 @@ def test_recovery(phase):
           "git -C /home/updater/target rev-parse HEAD^")"
 
         # Verify transaction cleanup.
+        retired=/home/updater/.local/state/nixos-update/retired-${stage##*/nixos-update-}
+        cmp "$retired/original.lock" "$retired/displaced.lock"
+        test ! -e "$stage"
         test ! -e /home/updater/.local/state/nixos-update/active
 
         # Verify the pushed lock file matches the live lock file.
@@ -157,6 +187,15 @@ def test_publish_recovery():
             test "$?" -eq 137
         fi
 
+        test "$(cat /home/updater/contender.status)" = 9
+        grep -F 'host transaction lock' /home/updater/contender.log
+        if su - updater -c 'nixos-update --flake /home/updater/input-work --host vm --no-commit' > /tmp/pending-checkout 2>&1; then
+            exit 1
+        else
+            test "$?" -eq 9
+        fi
+        grep -F 'A transaction is pending' /tmp/pending-checkout
+
         COMMIT=$(target_git rev-parse HEAD)
         test "$COMMIT" != "$BASE_COMMIT"
         test "$(target_git rev-parse HEAD^)" = "$BASE_COMMIT"
@@ -181,6 +220,7 @@ def test_publish_recovery():
         test "$(readlink /nix/var/nix/profiles/system)" = "$PROFILE_BEFORE"
         test "$(cat /etc/nixos-update-marker)" = "$MARKER_BEFORE"
         test ! -e "$JOURNAL"
+        test -z "$(find /home/updater/target/.git -maxdepth 1 -name 'nixos-update-*')"
     """)
 
 

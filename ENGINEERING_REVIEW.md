@@ -2,6 +2,40 @@
 
 Reviewed implementation and acceptance results at `24f1ac7`, the merge of multi-host discovery, build-only and publication into `main`. Findings 1, 2, 3, 5 and 6 are resolved. The current Git push contract supersedes finding 4. Finding 7 remains open for broader release qualification. [Multi-host design](multi-host-enhancement.md) · [Remaining release work](REMEDIATION_PLAN.md)
 
+## Separate-filesystem transaction review
+
+Journal publication (`staging-*` to `active`), manifest replacement and retirement
+(`active` to `retired-*`) each rename within private state. State ancestors,
+manifest files and containing directories participate in the existing sync
+protocol. The host lock is taken before the per-checkout lock. The active slot
+selects the owning checkout even after process death releases the advisory locks.
+Build roots, operation evidence, credential handling and Git push receipts have
+no dependency on the live lock's filesystem.
+
+The original cross-directory dependency was `RENAME_EXCHANGE` between
+`active/displaced.lock` and `flake.lock`. The state directory sync for the
+install intent also made the candidate directory entry durable. Recovery from
+install intent opens both parents, verifies file type, link count, metadata,
+device, inode and hashes, then syncs both directories. Matching candidate bytes
+alone cannot establish an exchange. Historical schemas keep their existing
+exchange path and recovery rules. [Journal](src/transaction.rs) · [Workflow](src/workflow.rs)
+
+Schema 5 uses checkout-local staging when either the device or the Linux mount
+ID differs. The staging name derives from the validated transaction ID under
+the admitted Git directory. Descriptor-relative opens, exclusive creation,
+owner and mode checks and the journaled directory identity bind staging to
+the transaction. The capability probe and the actual exchange run on the
+selected filesystem. Private source materialisation and the path-limited
+commit exclude Git metadata. [Staging implementation](src/workflow/staging.rs)
+
+| Interruption boundary | Durable evidence and recovery |
+| --- | --- |
+| Stage creation | Publish the prepared journal first. Sync the new directory and its parents before recording its identity. A directory left before that receipt, or unexpected probe files left by a kill, requires inspection. Cleanup only removes a bound, empty directory after abort. |
+| Build and candidate staging | A known build failure can abort with the live original intact. A partial candidate write or sync before the built receipt leaves the build-started journal for manual reconciliation. The built receipt binds the synced candidate and both inode identities. |
+| Install intent and exchange | Sync intent in state before the single exchange. If the live original remains with intent recorded, stop. If both names prove the exchange, sync both parents before continuing. Later effect checks revalidate the displaced original and live candidate. |
+| Activation, commit or push | Retain both names and the journal on uncertainty. A push-started record still needs a durable success receipt before automatic completion. |
+| Terminal cleanup | Verify terminal evidence and backups, archive the verified displaced bytes with a no-clobber publish in state, then sync state before unlinking staging. Sync the staging directory after unlink and its Git parent after removal. A retry accepts a missing displaced inode only with a verified archive. Retire the active slot last. |
+
 ## Findings
 
 | ID | Finding and disposition | Implementation and regression evidence |

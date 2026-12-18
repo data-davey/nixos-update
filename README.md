@@ -330,12 +330,24 @@ and commit the modified lock before running another update.
   overrides other than `GIT_PAGER` are refused. Push transactions also
   accept `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_ASKPASS`
   and `GIT_TERMINAL_PROMPT`.
-- For activation and publication, the checkout and private state directory must be on the
-  same local Linux filesystem with atomic rename exchange and directory
-  sync support. The updater needs write and search access to the checkout
-  directory and, when committing, its `.git` directory. The lock must be
-  owned by the updater, have a single hard link, and allow inspection of
-  extended attributes. Locks with extended attributes, ACLs, or special
+- The checkout and private state can occupy separate local Linux filesystems,
+  mounts or Btrfs subvolumes. Both must support file and directory sync.
+  Recovery across a reboot requires persistent storage that honors those
+  syncs at both locations.
+  State must support atomic journal replacement and no-clobber rename.
+  The checkout must support atomic rename exchange, and `flake.lock` must
+  be on the checkout directory's mount and filesystem. The updater needs
+  write and search access to the checkout and, when committing, to `.git`.
+  Linux procfs must expose mount IDs in `/proc/self/fdinfo`.
+- When state is across a rename boundary, `.git` must also be writable and
+  share the checkout's mount and filesystem, including for `--no-commit`.
+  The checkout root and `.git` must be owned by the updater or root, with
+  group and other write permission disabled. Keep both filesystems mounted
+  at their recorded paths throughout the transaction and recovery. Restoring
+  one side from a snapshot requires manual reconciliation with the other.
+- The lock must be owned by the updater, have a single hard link, and allow
+  inspection of extended attributes. Files created in the exchange directory
+  must receive the live lock's owner and group. Locks with extended attributes, ACLs, or special
   mode bits are refused. For activation, the two system links must resolve
   to the same closure before an update. Trust the flake, its inputs, and any local Git
   hooks.
@@ -349,12 +361,21 @@ and commit the modified lock before running another update.
 ### Safeguards and failure handling
 
 Before activation or publication, the updater checks checkout permissions
-and rename exchange support in private state. Local activation also checks
+and tests rename exchange in the selected staging directory. Local activation also checks
 system identity and the installed rebuild executable. The updater builds
 from a private snapshot containing the candidate lock. Before replacing the
 live lock, it roots the built closures and records the original and candidate
-locks. A build failure leaves the live lock in place. Installation retains
-the original lock under `displaced.lock` in the journal.
+locks. A build failure leaves the live lock in place.
+
+On a shared mount and filesystem, installation exchanges the candidate at
+`active/displaced.lock` with the live lock. Across a rename boundary, it
+uses `.git/nixos-update-<transaction-id>/displaced.lock` for the exchange.
+This mode-0700 directory is outside the worktree seen by Git and the flake
+build. The exchange preserves the original inode there throughout activation,
+commit, push and any uncertain outcome. After durable completion the updater
+archives its verified bytes in private state, syncs the archive, then removes
+the staging file and directory. Both layouts retain `original.lock`,
+`candidate.lock` and the completed transaction's `displaced.lock` in history.
 
 Activation verification requires a successful switch exit, the same boot,
 and both `/run/current-system` and `/nix/var/nix/profiles/system` pointing
@@ -403,9 +424,13 @@ without that receipt requires manual reconciliation. A lost connection
 can hide a successful remote update. Rejection and uncertainty preserve
 the local commit and journal.
 
-Journal schema 4 records the operation and, when applicable, the
+Journal schemas 4 and 5 record the operation and, when applicable, the
 frozen host selection, rooted candidate and clean revision outputs,
-upstream binding and push receipt. Fully evidenced schema 3 records and
+upstream binding and push receipt. Schema 5 selects checkout-local staging
+and records its directory identity. Its `Built` receipt binds the staged
+candidate and live original by identity and hash. Schema 4 and supported
+older journals continue using their original state-local exchange path.
+Fully evidenced schema 3 records and
 schema 2 local-only records are interpreted as local activation.
 Incomplete legacy records, version 2 pushes and legacy push-enabled
 terminal records without a durable push receipt require manual recovery.
@@ -413,9 +438,12 @@ terminal records without a durable push receipt require manual recovery.
 1. Stop other writers and confirm that the previous updater and its
    children, including switch processes and Git hooks, have stopped.
    If their status is uncertain, leave the journal in place. Keep private
-   copies of the active state and live lock. Compare the journal hashes,
-   original lock, candidate lock, and any displaced lock against the live
-   bytes.
+   copies of the active state and live lock. For schema 5, preserve the
+   recorded checkout's `.git/nixos-update-<transaction-id>` directory too.
+   Compare both exchange names with the journal's identities and hashes.
+   Before exchange, the staged file contains the candidate. After exchange,
+   it holds the original. Missing or substituted pre-completion evidence
+   requires inspection. Leave an unidentified staging directory intact.
 2. Inspect `git status`, the staged and unstaged diffs, and any resulting
    commit by ID. For local activation, check both system links, the NixOS
    generations, logs, and affected services. Matching links alone cannot establish that an
@@ -441,7 +469,8 @@ terminal records without a durable push receipt require manual recovery.
    outcome. If you need to keep the built closure, establish a separate
    Nix GC root first. With all updaters stopped, move the whole active
    directory to a new private archive name under the same state root.
-   Retain all lock copies. Reconcile and archive legacy or unreadable
+   For schema 5, also archive the verified checkout-local staging evidence
+   privately before removing its directory. Retain all lock copies. Reconcile and archive legacy or unreadable
    state manually as well.
 
 ## Development

@@ -106,7 +106,7 @@ fn run(cli: Cli) -> i32 {
                 );
                 return 9;
             }
-            return match store.remove_completed(&journal) {
+            return match workflow::retire_terminal(&store, &journal) {
                 Ok(()) => {
                     println!("Retired the terminal transaction.");
                     0

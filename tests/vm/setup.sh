@@ -9,6 +9,20 @@ test "$(readlink -f /run/current-system)" = \
   "$(readlink -f /nix/var/nix/profiles/system)"
 
 
+# Put the checkout and private state on distinct subvolumes of one real
+# Btrfs filesystem. Keep the state mount at its ordinary XDG default.
+truncate -s 256M /var/tmp/nixos-update-btrfs.img
+mkfs.btrfs -q /var/tmp/nixos-update-btrfs.img
+install -d /mnt/nixos-update-storage
+mount -o loop /var/tmp/nixos-update-btrfs.img /mnt/nixos-update-storage
+btrfs subvolume create /mnt/nixos-update-storage/@
+btrfs subvolume create /mnt/nixos-update-storage/@home
+install -d -o updater -g users /home/updater/.local/state /home/updater/target
+mount --bind /mnt/nixos-update-storage/@ /home/updater/target
+mount --bind /mnt/nixos-update-storage/@home /home/updater/.local/state
+chown updater:users /home/updater/.local/state
+test "$(stat -c %d /home/updater/target)" != "$(stat -c %d /home/updater/.local/state)"
+
 # Create the working directories as root during fixture preparation.
 install -d -o root -g root \
   /home/updater/input-work \
