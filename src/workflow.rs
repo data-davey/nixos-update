@@ -1,6 +1,6 @@
 use std::{
     ffi::CString,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, File, Metadata},
     io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
@@ -11,15 +11,18 @@ use std::{
 
 use thiserror::Error;
 
+mod staging;
+use staging::{CheckoutStage, ExchangePaths};
+
 use crate::{
     cli::Cli,
     command::{CommandRunner, CommandSpec, describe_outcome},
     git::{self, GitState, RevalidationError, SafetySnapshot},
     nix::{self, BuildError, Candidate},
     transaction::{
-        FileIdentity, Journal, JournalError, JournalStart, JournalStore, LockExchange, Operation,
-        Phase, PublishEvidence, RequestedFlags, RevisionEvidence, SystemSnapshot, hash,
-        rename_with_flags,
+        Boundary, FileIdentity, Journal, JournalError, JournalStart, JournalStore, LockExchange,
+        Operation, Phase, PublishEvidence, RequestedFlags, RevisionEvidence, SystemSnapshot,
+        checkpoint, hash, rename_with_flags,
     },
 };
 
@@ -215,16 +218,17 @@ fn run_transaction<R: CommandRunner>(
     } else {
         SystemSnapshot::default()
     };
-    check_install_filesystem(
+    let checkout_staging = staging::check_filesystems(
         &git_state.root,
         transaction_directory,
-        &lock_metadata,
+        &live_file,
         !cli.no_commit,
     )
     .map_err(WorkflowError::Preflight)?;
     let store = JournalStore::new(transaction_directory);
     let journal = store.create(
         JournalStart {
+            checkout_staging,
             repository: git_state.root.clone(),
             original_head: git_state.head.clone(),
             host: host.to_owned(),
@@ -253,6 +257,13 @@ fn run_transaction<R: CommandRunner>(
         lock_inspector,
         journal,
     };
+    if checkout_staging {
+        let stage = CheckoutStage::open(&tx.journal)?;
+        let directory = stage.create()?;
+        tx.journal.staging_id = Some(FileIdentity::from(&directory.metadata()?));
+        tx.store.save(&tx.journal)?;
+        staging::probe_exchange(&directory).map_err(WorkflowError::Preflight)?;
+    }
     tx.transition(Phase::BuildStarted)?;
     let build = if let Some(evidence) = tx.journal.publish() {
         let hosts = evidence.hosts.clone();
@@ -289,6 +300,10 @@ fn run_transaction<R: CommandRunner>(
     } else {
         tx.journal.built_closure = result.into_iter().next();
     }
+    if checkout_staging {
+        let paths = ExchangePaths::for_journal(&store, &tx.journal, lock_inspector)?;
+        tx.journal.exchange = Some(tx.stage_candidate(&paths)?);
+    }
     tx.transition(Phase::Built)?;
     tx.install()?;
     let summary = candidate
@@ -303,36 +318,6 @@ fn run_transaction<R: CommandRunner>(
         tx.activate()?;
         tx.finish_activated(&summary)
     }
-}
-
-fn check_install_filesystem(
-    checkout: &Path,
-    transaction_directory: &Path,
-    lock: &Metadata,
-    commit: bool,
-) -> io::Result<()> {
-    let state = transaction_directory
-        .parent()
-        .ok_or_else(|| io::Error::other("missing state parent"))?;
-    if fs::metadata(state)?.dev() != lock.dev() || fs::metadata(checkout)?.dev() != lock.dev() {
-        return Err(io::Error::other(
-            "private state and checkout must be on the same filesystem",
-        ));
-    }
-    check_directory_writable(checkout)?;
-    if commit {
-        check_directory_writable(&checkout.join(".git"))?;
-    }
-
-    // Check exchange support in private state without touching the checkout.
-    // Installation still verifies the actual exchange across both directories.
-    let first = tempfile::NamedTempFile::new_in(state)?;
-    let second = tempfile::NamedTempFile::new_in(state)?;
-    rename_with_flags(first.path(), second.path(), libc::RENAME_EXCHANGE).map_err(|error| {
-        io::Error::other(format!(
-            "private state does not support lock exchange: {error}"
-        ))
-    })
 }
 
 fn check_directory_writable(path: &Path) -> io::Result<()> {
@@ -414,7 +399,7 @@ pub fn resume<R: CommandRunner>(
         }
         Phase::Committed | Phase::Pushed => tx.finish_committed(),
         Phase::Completed | Phase::Aborted => {
-            tx.store.remove_completed(&tx.journal)?;
+            retire(tx.store, &tx.journal, tx.lock_inspector)?;
             Ok("Retired the terminal transaction.".into())
         }
         _ => unreachable!("manual phases were handled above"),
@@ -439,7 +424,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
             Phase::Committed => self.validate_publish_revision(),
             Phase::RevisionValidated | Phase::Pushed => self.finish_committed(),
             Phase::Completed | Phase::Aborted => {
-                self.store.remove_completed(&self.journal)?;
+                retire(self.store, &self.journal, self.lock_inspector)?;
                 Ok("Retired the terminal publication.".into())
             }
             _ => Err(self.manual("the phase cannot be resumed as publication")),
@@ -532,6 +517,16 @@ impl<R: CommandRunner> Transaction<'_, R> {
             .exchange
             .as_ref()
             .ok_or_else(|| self.manual("missing candidate installation evidence"))?;
+        if self.journal.checkout_staging() {
+            return Ok(
+                ExchangePaths::for_journal(self.store, &self.journal, self.lock_inspector)?
+                    .verify(
+                        exchange,
+                        &self.journal.original_lock_hash,
+                        &self.journal.candidate_lock_hash,
+                    )?,
+            );
+        }
         let (file, bytes) = self
             .lock_inspector
             .open(&self.state.root.join("flake.lock"))?;
@@ -565,7 +560,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_original(false)?;
         self.check_system(false)?;
         self.transition(Phase::Aborted)?;
-        self.store.remove_completed(&self.journal)?;
+        retire(self.store, &self.journal, self.lock_inspector)?;
         Ok("Aborted before installation; the original flake.lock is intact.".into())
     }
 
@@ -641,6 +636,55 @@ impl<R: CommandRunner> Transaction<'_, R> {
         }
     }
 
+    fn stage_candidate(&self, paths: &ExchangePaths) -> Result<LockExchange, WorkflowError> {
+        let live = self.state.root.join("flake.lock");
+        let (original, bytes) = self.lock_inspector.open(&live)?;
+        let metadata = original.metadata()?;
+        if hash(&bytes) != self.journal.original_lock_hash {
+            return Err(self.manual("live lock changed before staging"));
+        }
+        let candidate = fs::read(self.store.candidate_lock_path())?;
+        if hash(&candidate) != self.journal.candidate_lock_hash {
+            return Err(self.manual("candidate backup hash mismatch"));
+        }
+        let file = match staging::create_candidate(&paths.staged) {
+            Ok(mut file) => {
+                file.write_all(&candidate)?;
+                file.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o777))?;
+                file
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && !self.journal.checkout_staging() =>
+            {
+                let (file, bytes) = self
+                    .lock_inspector
+                    .open_at(&paths.staged, c"displaced.lock")
+                    .map_err(|_| {
+                        self.manual(
+                            "a previously staged lock is unsafe; preserve it for manual inspection",
+                        )
+                    })?;
+                if bytes != candidate {
+                    return Err(self.manual("a previously staged lock differs from the candidate; preserve it for manual inspection"));
+                }
+                file
+            }
+            Err(error) => return Err(error.into()),
+        };
+        checkpoint(Boundary::CandidateFileSync)?;
+        file.sync_all()?;
+        checkpoint(Boundary::CandidateDirectorySync)?;
+        paths.staged.sync_all()?;
+        if !same_permissions(&metadata, &file.metadata()?) {
+            return Err(self.manual("candidate owner, group or mode cannot be preserved"));
+        }
+        Ok(LockExchange {
+            original: FileIdentity::from(&metadata),
+            candidate: FileIdentity::from(&file.metadata()?),
+        })
+    }
+
     fn install(&mut self) -> Result<(), WorkflowError> {
         if let Some(paths) = self.paths {
             activation_command(self.runner, paths)?;
@@ -651,64 +695,29 @@ impl<R: CommandRunner> Transaction<'_, R> {
         if !self.journal.flags.no_push {
             self.checked_upstream()?;
         }
-        let live = self.state.root.join("flake.lock");
-        let staged = self.store.directory().join("displaced.lock");
-        let (original, bytes) = self.lock_inspector.open(&live)?;
-        let metadata = original.metadata()?;
-        if hash(&bytes) != self.journal.original_lock_hash {
-            return Err(self.manual("live lock changed before staging"));
-        }
-        let candidate = fs::read(self.store.candidate_lock_path())?;
-        if hash(&candidate) != self.journal.candidate_lock_hash {
-            return Err(self.manual("candidate backup hash mismatch"));
-        }
-        let file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staged)
-        {
-            Ok(mut file) => {
-                file.write_all(&candidate)?;
-                file.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o777))?;
-                file
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let (file, bytes) = self.lock_inspector.open(&staged).map_err(|_| {
-                    self.manual(
-                        "a previously staged lock is unsafe; preserve it for manual inspection",
-                    )
-                })?;
-                if bytes != candidate {
-                    return Err(self.manual("a previously staged lock differs from the candidate; preserve it for manual inspection"));
-                }
-                file
-            }
-            Err(error) => return Err(error.into()),
+        let paths = ExchangePaths::for_journal(self.store, &self.journal, self.lock_inspector)?;
+        let exchange = match &self.journal.exchange {
+            Some(receipt) => receipt.clone(),
+            None => self.stage_candidate(&paths)?,
         };
-        file.sync_all()?;
-        if !same_permissions(&metadata, &file.metadata()?) {
-            return Err(self.manual("candidate owner, group or mode cannot be preserved"));
-        }
-        let exchange = LockExchange {
-            original: FileIdentity::from(&metadata),
-            candidate: FileIdentity::from(&file.metadata()?),
-        };
+        paths.verify_before(
+            &exchange,
+            &self.journal.original_lock_hash,
+            &self.journal.candidate_lock_hash,
+        )?;
         self.journal.exchange = Some(exchange.clone());
         self.transition(Phase::LockInstallStarted)?;
         self.check_original(false)?;
         self.check_system(false)?;
-        preserve_exchange(
-            self.lock_inspector,
-            &live,
-            &staged,
-            &exchange,
-            &self.journal.original_lock_hash,
-            &self.journal.candidate_lock_hash,
-        )
-        .map_err(|error| {
-            self.manual(&format!("lock installation could not be verified: {error}"))
-        })?;
+        paths
+            .exchange(
+                &exchange,
+                &self.journal.original_lock_hash,
+                &self.journal.candidate_lock_hash,
+            )
+            .map_err(|error| {
+                self.manual(&format!("lock installation could not be verified: {error}"))
+            })?;
         self.check_original(true)?;
         self.transition(Phase::LockInstalled)
     }
@@ -718,9 +727,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
             self.journal.exchange.as_ref().ok_or_else(|| {
                 self.manual("lock write was interrupted without exchange evidence")
             })?;
-        let live = self.state.root.join("flake.lock");
-        let staged = self.store.directory().join("displaced.lock");
-        let paths = ExchangePaths::open(self.lock_inspector, &live, &staged)?;
+        let paths = ExchangePaths::for_journal(self.store, &self.journal, self.lock_inspector)?;
         paths.verify(exchange, &self.journal.original_lock_hash, &self.journal.candidate_lock_hash)
             .map_err(|_| self.manual("lock write was interrupted; preserve and compare the live lock and both retained names"))?;
         self.check_original(true)?;
@@ -1007,7 +1014,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
 
     fn complete(&mut self, message: String) -> Result<String, WorkflowError> {
         self.transition(Phase::Completed)?;
-        self.store.remove_completed(&self.journal)?;
+        retire(self.store, &self.journal, self.lock_inspector)?;
         Ok(message)
     }
 
@@ -1047,18 +1054,28 @@ impl<R: CommandRunner> Transaction<'_, R> {
     }
 }
 
+fn displaced_path(store: &JournalStore, journal: &Journal) -> PathBuf {
+    let directory = if journal.checkout_staging() {
+        journal.repository.join(".git").join(journal.staging_name())
+    } else {
+        store.directory().to_owned()
+    };
+    directory.join("displaced.lock")
+}
+
 pub fn recovery_summary(store: &JournalStore, journal: &Journal, paths: &SystemPaths) -> String {
     if journal.publish().is_some() {
         return publish_recovery_summary(store, journal);
     }
     let now = read_system(paths);
     format!(
-        "Transaction {} ({:?}) for {:?} host {}. Journal {}. Commit {:?}. Original {}, candidate {}. current-system={:?} (recorded {:?}), system-profile={:?} (recorded {:?}). Preserve all files and see README.md manual recovery.",
+        "Transaction {} ({:?}) for {:?} host {}. Journal {}. Exchange file {}. Commit {:?}. Original {}, candidate {}. current-system={:?} (recorded {:?}), system-profile={:?} (recorded {:?}). Preserve all files and see README.md manual recovery.",
         journal.transaction_id,
         journal.recovery_from.unwrap_or(journal.phase),
         journal.repository,
         journal.host,
         store.directory().display(),
+        displaced_path(store, journal).display(),
         journal.commit,
         journal.original_lock_hash,
         journal.candidate_lock_hash,
@@ -1075,12 +1092,13 @@ fn publish_recovery_summary(store: &JournalStore, journal: &Journal) -> String {
         .map(|evidence| evidence.hosts.join(", "))
         .unwrap_or_default();
     format!(
-        "Publication {} ({:?}) for {:?}, hosts [{}]. Journal {}. Commit {:?}. Original lock {}, candidate lock {}. Preserve the journal and live files. See README.md manual recovery.",
+        "Publication {} ({:?}) for {:?}, hosts [{}]. Journal {}. Exchange file {}. Commit {:?}. Original lock {}, candidate lock {}. Preserve the journal and live files. See README.md manual recovery.",
         journal.transaction_id,
         journal.recovery_from.unwrap_or(journal.phase),
         journal.repository,
         hosts,
         store.directory().display(),
+        displaced_path(store, journal).display(),
         journal.commit,
         journal.original_lock_hash,
         journal.candidate_lock_hash,
@@ -1178,83 +1196,28 @@ fn directory_identity(endpoint: impl AsRef<Path>) -> io::Result<FileIdentity> {
     Ok(FileIdentity::from(&metadata))
 }
 
-struct ExchangePaths {
-    inspector: LockInspector,
-    live: File,
-    staged: File,
+pub fn retire_terminal(store: &JournalStore, journal: &Journal) -> Result<(), WorkflowError> {
+    retire(store, journal, LockInspector::Native)
 }
 
-impl ExchangePaths {
-    fn open(inspector: LockInspector, live: &Path, staged: &Path) -> io::Result<Self> {
-        let open_parent = |path: &Path| {
-            File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(
-                    path.parent()
-                        .ok_or_else(|| io::Error::other("missing exchange parent"))?,
-                )
-        };
-        Ok(Self {
-            inspector,
-            live: open_parent(live)?,
-            staged: open_parent(staged)?,
-        })
-    }
-
-    fn verify(
-        &self,
-        exchange: &LockExchange,
-        original_hash: &str,
-        candidate_hash: &str,
-    ) -> io::Result<()> {
-        let (displaced, displaced_bytes) =
-            self.inspector.open_at(&self.staged, c"displaced.lock")?;
-        let (installed, installed_bytes) = self.inspector.open_at(&self.live, c"flake.lock")?;
-        if FileIdentity::from(&displaced.metadata()?) != exchange.original
-            || hash(&displaced_bytes) != original_hash
-            || FileIdentity::from(&installed.metadata()?) != exchange.candidate
-            || hash(&installed_bytes) != candidate_hash
+fn retire(
+    store: &JournalStore,
+    journal: &Journal,
+    inspector: LockInspector,
+) -> Result<(), WorkflowError> {
+    if journal.checkout_staging() {
+        // Re-read and sync terminal evidence and both backups before releasing
+        // the original inode. A retry may observe either side of each unlink.
+        if !matches!(journal.phase, Phase::Completed | Phase::Aborted) || store.load()? != *journal
         {
-            return Err(io::Error::other(
-                "competing edit detected; the displaced name was retained",
+            return Err(WorkflowError::Recovery(
+                "terminal evidence changed before staging cleanup".into(),
             ));
         }
-        self.live.sync_all()?;
-        self.staged.sync_all()
+        CheckoutStage::open(journal)?.cleanup(store, journal, inspector)?;
     }
-}
-
-fn preserve_exchange(
-    inspector: LockInspector,
-    live: &Path,
-    staged: &Path,
-    exchange: &LockExchange,
-    original_hash: &str,
-    candidate_hash: &str,
-) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let paths = ExchangePaths::open(inspector, live, staged)?;
-    let (before, bytes) = inspector.open_at(&paths.live, c"flake.lock")?;
-    if FileIdentity::from(&before.metadata()?) != exchange.original || hash(&bytes) != original_hash
-    {
-        return Err(io::Error::other(
-            "live lock identity or bytes changed before exchange",
-        ));
-    }
-    let result = unsafe {
-        libc::renameat2(
-            paths.staged.as_raw_fd(),
-            c"displaced.lock".as_ptr(),
-            paths.live.as_raw_fd(),
-            c"flake.lock".as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    paths.verify(exchange, original_hash, candidate_hash)
+    store.remove_completed(journal)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1351,6 +1314,7 @@ fn same_permissions(left: &Metadata, right: &Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod separate_filesystems;
     use super::*;
     use crate::{
         command::{CommandOutput, SystemRunner, UncertainCommand},
@@ -2246,6 +2210,7 @@ mod tests {
         let mut journal = store
             .create(
                 JournalStart {
+                    checkout_staging: false,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -2319,6 +2284,7 @@ mod tests {
         let journal = store
             .create(
                 JournalStart {
+                    checkout_staging: false,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -2390,6 +2356,7 @@ mod tests {
         store
             .create(
                 JournalStart {
+                    checkout_staging: false,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -2444,6 +2411,7 @@ mod tests {
         let mut journal = store
             .create(
                 JournalStart {
+                    checkout_staging: false,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -3021,6 +2989,7 @@ mod tests {
         let mut journal = seed
             .create(
                 JournalStart {
+                    checkout_staging: false,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -3138,15 +3107,10 @@ mod tests {
         };
         fs::write(&live, b"outside editor").unwrap();
         assert!(
-            preserve_exchange(
-                LockInspector::Fixture,
-                &live,
-                &staged,
-                &exchange,
-                &hash(b"original"),
-                &hash(b"candidate")
-            )
-            .is_err()
+            ExchangePaths::in_state(repo.path(), state.path(), LockInspector::Fixture)
+                .unwrap()
+                .exchange(&exchange, &hash(b"original"), &hash(b"candidate"))
+                .is_err()
         );
         assert_eq!(fs::read(&live).unwrap(), b"outside editor");
         assert_eq!(fs::read(&staged).unwrap(), b"candidate");
@@ -3154,7 +3118,7 @@ mod tests {
         // Interleave the editor after observation and before the actual exchange.
         crate::transaction::rename_with_flags(&staged, &live, libc::RENAME_EXCHANGE).unwrap();
         assert!(
-            ExchangePaths::open(LockInspector::Fixture, &live, &staged)
+            ExchangePaths::in_state(repo.path(), state.path(), LockInspector::Fixture)
                 .unwrap()
                 .verify(&exchange, &hash(b"original"), &hash(b"candidate"))
                 .is_err()
@@ -3170,6 +3134,7 @@ mod tests {
         let mut journal = store
             .create(
                 JournalStart {
+                    checkout_staging: false,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),

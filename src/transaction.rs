@@ -111,6 +111,8 @@ impl PublishEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Journal {
     pub schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staging_id: Option<FileIdentity>,
     pub transaction_id: String,
     pub repository: PathBuf,
     pub original_head: String,
@@ -140,6 +142,14 @@ pub struct Journal {
 }
 
 impl Journal {
+    pub fn checkout_staging(&self) -> bool {
+        self.schema_version == 5
+    }
+
+    pub fn staging_name(&self) -> String {
+        format!("nixos-update-{}", self.transaction_id)
+    }
+
     pub fn publish(&self) -> Option<&PublishEvidence> {
         match &self.operation {
             Some(Operation::Publish(evidence)) => Some(evidence),
@@ -150,6 +160,7 @@ impl Journal {
 
 #[derive(Debug, Clone)]
 pub struct JournalStart {
+    pub checkout_staging: bool,
     pub repository: PathBuf,
     pub original_head: String,
     pub host: String,
@@ -234,7 +245,8 @@ impl JournalStore {
             .unwrap_or_default()
             .as_nanos();
         let journal = Journal {
-            schema_version: 4,
+            schema_version: if start.checkout_staging { 5 } else { 4 },
+            staging_id: None,
             transaction_id: format!("{}-{now}", std::process::id()),
             repository: start.repository,
             original_head: start.original_head,
@@ -296,7 +308,7 @@ impl JournalStore {
                 journal.push_receipt.clone_from(&journal.commit);
             }
         }
-        if journal.schema_version != 4 {
+        if !matches!(journal.schema_version, 4 | 5) {
             return Err(JournalError::Corrupt(format!(
                 "unsupported schema version {} for this transaction; preserve and reconcile the journal manually",
                 journal.schema_version
@@ -375,6 +387,51 @@ impl JournalStore {
         write_atomic(&self.journal_path, &bytes).map_err(|source| self.io_error(source))
     }
 
+    /// Publish verified displaced bytes before the checkout-local inode can be
+    /// released. On a cleanup retry the source may already have been unlinked.
+    pub fn archive_displaced(&self, bytes: Option<&[u8]>, digest: &str) -> io::Result<()> {
+        use std::io::{Read, Seek};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let archive = self.directory.join("displaced.lock");
+        let mut file = match fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&archive)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let contents = bytes.ok_or_else(|| {
+                    io::Error::other("both displaced lock and archival evidence are missing")
+                })?;
+                let mut temp = NamedTempFile::new_in(&self.directory)?;
+                set_private_file(temp.as_file())?;
+                temp.write_all(contents)?;
+                temp.as_file().sync_all()?;
+                temp.persist_noclobber(&archive)
+                    .map_err(|error| error.error)?
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o7777 != 0o600
+        {
+            return Err(io::Error::other("unsafe displaced lock archive"));
+        }
+        let mut archived = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut archived)?;
+        if hash(&archived) != digest {
+            return Err(io::Error::other("displaced lock archive hash mismatch"));
+        }
+        file.sync_all()?;
+        checkpoint(Boundary::ArchiveSync)?;
+        sync_dir(&self.directory)
+    }
+
     pub fn remove_completed(&self, journal: &Journal) -> Result<(), JournalError> {
         validate_evidence(journal)?;
         if !matches!(journal.phase, Phase::Completed | Phase::Aborted) {
@@ -427,7 +484,19 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
     let phase = journal.recovery_from.unwrap_or(journal.phase);
     let flags = &journal.flags;
     let publish = journal.publish();
-    if journal.schema_version != 4
+    if !matches!(journal.schema_version, 4 | 5)
+        || journal.schema_version == 4 && journal.staging_id.is_some()
+        || journal.schema_version == 5
+            && !matches!(phase, Prepared | Aborted)
+            && journal.staging_id.is_none()
+        || journal.staging_id.as_ref().is_some_and(|id| {
+            id.mode & libc::S_IFMT != libc::S_IFDIR
+                || id.mode & 0o777 != 0o700
+                || journal
+                    .original_lock_id
+                    .as_ref()
+                    .is_none_or(|lock| lock.device != id.device || lock.uid != id.uid)
+        })
         || journal.operation.is_none()
         || (journal.phase == RecoveryRequired) != journal.recovery_from.is_some()
         || journal
@@ -476,6 +545,7 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
             | Completed
     );
     let built = phase == Built || installed;
+    let staged = installed || journal.checkout_staging() && phase == Built;
     let switched = matches!(
         phase,
         Activated | CommitStarted | Committed | PushStarted | Pushed | Completed
@@ -493,7 +563,7 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
             .is_some_and(|id| !valid_commit_id(id) || id == journal.original_head)
         || pushed != journal.push_receipt.is_some()
         || pushed && journal.push_receipt != journal.commit
-        || installed
+        || staged
             && !journal.exchange.as_ref().is_some_and(|exchange| {
                 journal.original_lock_id.as_ref() == Some(&exchange.original)
                     && exchange.original.device == exchange.candidate.device
@@ -502,7 +572,7 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
                     && exchange.original.gid == exchange.candidate.gid
                     && exchange.original.mode == exchange.candidate.mode
             })
-        || !installed && phase != RestoreStarted && journal.exchange.is_some()
+        || !staged && phase != RestoreStarted && journal.exchange.is_some()
     {
         return Err(invalid());
     }
@@ -656,7 +726,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Boundary {
+pub(crate) enum Boundary {
+    StageParentSync,
+    CandidateFileSync,
+    CandidateDirectorySync,
+    BeforeExchange,
+    ExchangeLiveSync,
+    ExchangeStageSync,
+    ArchiveSync,
+    UnlinkSync,
+    RemovalSync,
     ManifestFileSync,
     ManifestRename,
     ManifestDirectorySync,
@@ -675,11 +754,16 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(crate) fn fail_next_boundary(boundary: Boundary) {
+    FAULT.set(Some(boundary));
+}
+
+#[cfg(test)]
 pub(crate) fn fail_next_write_of(phase: Phase) {
     PHASE_WRITE_FAILURE.set(Some(phase));
 }
 
-fn checkpoint(_boundary: Boundary) -> io::Result<()> {
+pub(crate) fn checkpoint(_boundary: Boundary) -> io::Result<()> {
     #[cfg(test)]
     if INTERRUPT.get() == Some(_boundary) {
         // The isolated test subprocess kills itself at this exact boundary.
@@ -830,6 +914,7 @@ mod tests {
 
     fn start() -> JournalStart {
         JournalStart {
+            checkout_staging: false,
             repository: "/fixture".into(),
             original_head: "a".repeat(40),
             host: "fixture".into(),

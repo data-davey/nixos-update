@@ -51,12 +51,14 @@ pkgs.testers.runNixOSTest {
     ];
 
     virtualisation.memorySize = 4096;
+    boot.supportedFilesystems = [ "btrfs" ];
 
     system.extraDependencies = [
       targetBuildClosure
     ];
 
     environment.systemPackages = [
+      pkgs.btrfs-progs
       cli
     ];
 

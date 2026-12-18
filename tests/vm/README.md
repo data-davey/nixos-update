@@ -102,8 +102,22 @@ NixOS installations.
 | No pending updates | A repeat invocation reports `Inputs: no changes`. |
 | Recover publication after its local commit | Interrupt `--publish --all-hosts --push` before clean-revision validation. Resume validates both targets and pushes the existing commit while preserving the coordinator's current system and raw profile link. |
 
+The fixture bind-mounts separate `@` and `@home` subvolumes of a disposable
+Btrfs image at the checkout and default XDG state location. Setup checks the
+actual device IDs. Interrupted runs inspect the private exchange slot and
+verify its contents, mount and removal. The Rust cross-filesystem regressions
+also accept `NIXOS_UPDATE_TEST_STATE_PARENT` to require a real second rename
+domain. They check that a direct exchange across the fixture boundary returns
+`EXDEV`.
+
+The built transaction is interrupted again after the live exchange while its
+install intent is still the last durable receipt. The VM checks that the two
+inode identities have exchanged names before resuming. The publication case
+also runs a second checkout while the first updater holds its host lock, then
+retries that checkout after the kill against the occupied active slot.
+
 The Git wrapper checks the active transaction journal for the requested
-`built`, `activated`, or `committed` phase and sends SIGKILL to its parent updater
+`built`, `lock_install_started`, `activated`, or `committed` phase and sends SIGKILL to its parent updater
 process. The test expects exit status 137 and checks that the remote branch
 has not advanced before resuming. The activation cases verify commit ancestry,
 matching current-system and system-profile closures, journal retirement and
