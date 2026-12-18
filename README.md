@@ -19,9 +19,15 @@ system it built, verifies the switch and commits the lock file locally.
 If an update is interrupted, it retains evidence of what happened and can
 resume from supported recovery points.
 
-> **Project status:** Under active development and live testing on NixOS
-> systems ahead of the first release. Review the
-> [supported environments and limitations](#safety) before use.
+For a flake shared by several machines, use a Linux coordinator to build
+the selected hosts and publish one lock commit. Publication validates the
+exact commit before an optional push. Each host can then deploy that
+revision separately.
+
+```sh
+nixos-update --flake . --list-hosts
+nixos-update --flake . --publish --all-hosts
+```
 
 ## Why nixos-update?
 
@@ -80,13 +86,16 @@ flowchart TD
     A[Validate configuration and Git state] --> B[Resolve new inputs privately]
     B --> C{Inputs changed?}
     C -- No --> D[Exit without an update]
-    C -- Yes --> E[Build candidate system]
-    E --> F{Build succeeded?}
-    F -- No --> G[Stop: live lock unchanged]
-    F -- Yes --> H[Install candidate lock]
-    H --> I[Activate exact built system]
-    I --> J[Verify activation]
-    J --> K[Commit lock locally]
+    C -- Yes --> E[Build and verify selected candidate outputs]
+    E --> F{Mode}
+    F -- Build-only --> G[Report verified hosts]
+    F -- Local update --> H[Install lock and switch local system]
+    H --> I[Verify activation]
+    I --> J[Commit lock by default]
+    F -- Publish --> K[Install and commit lock]
+    K --> L[Validate selected hosts at the exact commit]
+    J --> M[Push if requested]
+    L --> M
 ```
 
 During a normal update, the tool maintains a private transaction journal
@@ -162,11 +171,10 @@ Cargo's bin directory to your `PATH` if needed.
 nix develop --command cargo install --path . --locked
 ```
 
-For an actual update, run the tool as the ordinary user who owns or can
-write to the configuration checkout. You need Git, Nix with a local
-daemon, and permission to use system sudo to run
-`nixos-rebuild switch --store-path`. The updater uses the rebuild executable
-from the running NixOS system. Set up your Git commit identity for modes
+Run as an ordinary user with Git and Nix. Activation and publication need
+write access to the checkout. Local activation also requires permission
+to run the executing NixOS system’s `nixos-rebuild switch --store-path`
+via sudo. Set up your Git commit identity for modes
 that commit. See [Safety](#safety) for checkout and filesystem requirements.
 
 ## Quick start
@@ -202,8 +210,9 @@ or a flake output whose name differs from your hostname:
 nixos-update --flake ~/nixos-config --host workstation --dry-run
 ```
 
-Use your actual checkout path and configuration name. Run the updater
-on the machine you intend to update, not on a remote deployment host.
+For local activation, run the command on the machine you intend to switch.
+For build-only or publication, run it on the coordinator with access to
+builders or substitutes for the selected systems.
 
 ## Usage
 
@@ -211,7 +220,7 @@ With no options, `nixos-update` uses `/etc/nixos` and the local hostname.
 It updates all inputs, activates the build, and commits the lock locally.
 Use `--push` to opt into pushing. Push mode requires an upstream
 branch at the starting commit and read and write access to its push destination.
-Run the tool on the machine you intend to update. `--host` selects a flake output for that machine.
+During local activation, `--host` selects the flake output for the executing machine.
 
 | Option | Behaviour |
 | --- | --- |
@@ -279,7 +288,7 @@ and commit the modified lock before running another update.
   `flake.lock` at the repository root. Updates require a checked-out branch.
   The lock graph must be version 7. Mutable local inputs are unsupported.
   Locked paths directly in `/nix/store` are supported.
-- Linked worktrees, shallow and sparse checkouts, tracked symlinks,
+- Linked worktrees, redirected Git common directories, shallow and sparse checkouts, tracked symlinks,
   submodules, hidden index entries, source filters or Git attributes, and
   in-progress Git operations are unsupported. Inherited `GIT_*` environment
   overrides other than `GIT_PAGER` are refused. Push transactions also
@@ -435,19 +444,22 @@ The test wrapper drops inherited Git overrides before starting fixtures.
 The separate real-Nix tests exercise source and garbage-collection
 behaviour using temporary stores.
 
-The opt-in x86_64 NixOS test boots a disposable QEMU guest. It checks
-build-only, interruption and resume after build and activation, the
-resulting switch and local bare-repository push, and a repeat run with no
-changes. To run it on either CI service, manually dispatch the workflow
-with `run_vm_test` enabled. On x86_64 Linux, use the following command.
+The opt-in x86_64 VM suite covers discovery, multi-host build-only, local
+activation recovery and publication recovery. It interrupts publication
+after the lock commit and checks that resume validates both selected hosts
+and pushes the existing commit while preserving the coordinator’s system
+and profile links. Run it locally, or dispatch either CI workflow with
+`run_vm_test` enabled.
 
 ```sh
 nix build .#nixos-vm-test --no-link -L
 ```
 
-See [VM integration testing](tests/vm/README.md) for prerequisites,
-fixture architecture, offline dependency provisioning, recovery assertions
-and coverage limits.
+A separate opt-in check builds a foreign NixOS target through a configured
+Nix builder. Both the x86_64 VM suite and the x86_64-to-AArch64 build
+passed at `24f1ac7`. The AArch64 builder used QEMU emulation.
+[VM and builder test instructions](tests/vm/README.md) ·
+[Recorded results and coverage](ENGINEERING_REVIEW.md#verification-scope)
 
 ## Contributing
 

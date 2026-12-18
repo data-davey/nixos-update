@@ -1,69 +1,32 @@
 # Multi-host NixOS update coordination
 
-**Status:** Design proposal for review.
+A Linux coordinator can discover the hosts in a Git-managed flake, validate a proposed input update for a selected set, and publish one verified lock commit. The flake supplies the inventory, Nix selects builders and substitutes, and Git handles hooks, signing and transport. Deployment is a separate operator action. These workflows are implemented in `24f1ac7`. [CLI examples](README.md#usage) · [Acceptance results](ENGINEERING_REVIEW.md#verification-scope)
 
-Add an explicit `--publish` workflow that resolves flake inputs once, builds every selected NixOS configuration against the same private candidate lock, and commits that lock after all selected builds succeed. Keep local activation as the default for the existing single-machine command. Record the operation in the transaction journal so a resumed publish can never switch the coordinator.
+## Selection and source identity
 
-The flake supplies the host inventory. Nix realizes the selected systems using its configured stores, substituters, and builders. Git handles signing, hooks, transport, and authentication. Deployment remains a separate operator decision using existing NixOS or deployment tools.
+| Mode | Source and selection | Effect |
+| --- | --- | --- |
+| `--list-hosts` | Enumerate keys in the committed flake with its existing lock. Host values can remain unevaluated. | Print the sorted inventory. |
+| `--build-only` | Select repeated `--host NAME`, `--all-hosts`, or the local hostname by default. | Build and verify each selected candidate output using temporary roots. |
+| `--publish` | Require one or more explicit names or `--all-hosts`. | Build the candidate, install and commit the lock, validate the commit, then perform any requested push. |
+| Default update | Select one host, using the local hostname by default. | Build and activate that closure on the executing NixOS machine, then apply the requested Git options. |
 
-## Existing architecture
+For an update the coordinator materialises the base commit, verifies its tracked files and modes, resolves the selected inputs once and puts the exact candidate bytes at the private source’s physical `flake.lock`. An unchanged input graph ends the run before host validation. An input change can alter the inventory, so build-only and publish discover hosts from the candidate. They check the whole selection before the first build and deduplicate and sort the names. An unknown name, an unsupported selected name or an empty all-host selection fails. [Selection](src/main.rs) · [Source materialisation](src/nix.rs)
 
-The review covered the original checkout at `03c865c` and the Git publication refactor available on `origin/main` at `1d7ba0c`. The latter is the proposed implementation base.
-
-| Area | Finding and design consequence |
-| --- | --- |
-| Candidate preparation | The entry point materializes the starting Git commit. Input resolution writes a private candidate lock. Each call to `build_candidate` then makes another checkout and writes the candidate as its physical `flake.lock`. A flake can read that file directly. Keep one prepared source alive for discovery and every selected build. [Mode routing](src/main.rs) · [Nix commands](src/nix.rs) |
-| Host selection | The CLI takes one `--host` and otherwise uses the local hostname. An unchanged input graph exits before host selection. Build-only and normal update use separate build orchestration. Preserve the single-host defaults and the meaning of the no-change exit. [CLI](src/cli.rs) · [Mode routing](src/main.rs) |
-| Activation coupling | Preflight checks the running system and rebuild executable. Installation, commit verification, abort, diagnostics, and recovery also consult system state. Resume from `Built` or `LockInstalled` leads directly to activation. Changing only the initial execution path would leave a resumed publication capable of switching the coordinator. [Workflow and resume](src/workflow.rs) |
-| Transaction scope | Mutating runs acquire a per-user host lock and a checkout-keyed lock. They share one active journal, which currently records one host, one closure, and switch evidence. Reuse its durable transitions, original and candidate lock backups, and checked lock exchange. Make the evidence required for each transition depend on the recorded operation. [Locking](src/repository_lock.rs) · [Journal](src/transaction.rs) |
-| Git publication | At `03c865c`, automatic pushes were limited to local bare repositories. At `1d7ba0c`, the updater uses Git's configured upstream, binds the destination, and pushes an explicit commit to an explicit ref without force. An uncertain dispatched push requires manual reconciliation. Reuse this implementation for fleet publication. [Git preflight](src/git.rs) · [Push and recovery](src/workflow.rs) |
-
-## Proposed CLI
-
-| Command | Result |
-| --- | --- |
-| `nixos-update --list-hosts` | List the committed checkout's host keys using its existing lock. Skip input updates and system builds. |
-| `nixos-update --build-only --host web --host db` | Resolve once and validate the two selected candidate configurations privately. |
-| `nixos-update --build-only --all-hosts` | Validate every configuration exposed by the candidate. |
-| `nixos-update --publish --host web` | Validate the candidate for `web`, commit the lock locally, and validate the resulting revision. |
-| `nixos-update --publish --all-hosts --push` | Validate the full candidate host set, commit the lock, validate the revision, and push through Git. |
-| `nixos-update` or `nixos-update --host NAME` | Build one system, switch the executing machine, verify activation, and apply the existing commit and push options. |
-
-Require an explicit host selection for `--publish`. Accept repeated `--host` or `--all-hosts` in build-only and publish modes. Reject their combination, multi-host activation, and `--publish --no-commit`. A single `--build-only` retains its hostname default. Keep `--check` input-only, `--dry-run` as the existing local preview, and `--resume` driven by the journal. Repeated `--input` selects dependencies once for the whole run.
-
-For changed candidates, resolve every selector before the first build, remove duplicates, and report hosts in stable order. Reject unknown names and an empty all-host selection. If an output key cannot be addressed safely by the supported selector grammar, identify it explicitly and reject a selection that includes it. An unchanged-input run reports “no input changes” and makes no validation claim. A successful subset run names the hosts it covered.
-
-## Discovery and validation
-
-1. **Read keys from the exact top-level output.** Run `nix eval --json --apply builtins.attrNames` against `<private-flake>#.nixosConfigurations`. The leading dot disables Nix's package-prefix lookup. Use it for builds too, quoting each host as one attribute component so `db.prod` denotes a single host. A disposable Nix 2.35.6 probe with a colliding package output returned `["shadow"]` for the unqualified fragment. The absolute fragment returned the actual host keys, reflected a candidate lock change, and succeeded with host values that threw when evaluated. [Nix installable lookup](https://nix.dev/manual/nix/2.35/command-ref/new-cli/nix.html#flake-output-attribute) · [Nix evaluation](https://nix.dev/manual/nix/2.35/command-ref/new-cli/nix3-eval)
-2. **Freeze the source and lock together.** Materialize the recorded base commit, verify the private tracked files and modes against that tree, resolve the requested inputs once, and write the exact candidate bytes into the private checkout. Record their digest. Discover the selected set there because an updated input can change which hosts exist. Run discovery and builds with pure evaluation, lock updates and writes disabled, and flake-provided configuration disabled. Recheck the digest and live Git baseline before installing the lock. The existing engineering review documents a Git attribute conversion that can change private source bytes while leaving the live checkout clean. [Source-equivalence finding](ENGINEERING_REVIEW.md)
-3. **Build and verify one host at a time initially.** Invoke the existing supervised runner for each selected `config.system.build.toplevel`. This retains the one-output parser, identifies the failing host, and permits distinct host names to share a closure. Keep a private GC root for each result while its evidence is needed. Verify the store path, root target, and NixOS closure markers without executing target binaries. On failure, report which hosts succeeded, which failed, and which were unbuilt. Write one aggregate `Built` receipt only when the selected and successful host sets match.
-4. **Delegate heterogeneous realization to Nix.** An x86_64 coordinator requests an AArch64 system using the same interface. The flake determines the derivation, and Nix selects compatible builders or substitutes. If Nix cannot realize a selected host, stop before lock installation. Retain the supported Linux checkout, filesystem, and local store requirements for publication. Remove its dependency on system profiles, sudo, and the rebuild executable. [Nix remote builds](https://nix.dev/manual/nix/2.35/advanced-topics/distributed-builds)
+Discovery and builds use pure evaluation with the lock frozen and flake-provided configuration disabled. Absolute lookup starts at `#.nixosConfigurations` and quotes each host as one component, so `db.prod` names one key. Each selected build must return one registered, rooted system closure. Different names may resolve to the same closure. Builds run sequentially and stop at the first failure. A partial set cannot authorise lock installation. The coordinator verifies outputs without executing target binaries. [Nix commands and closure checks](src/nix.rs) · [Builder test](tests/vm/README.md#foreign-system-builder-check)
 
 ## Publication and recovery
 
-Introduce two journal intents, `ActivateLocal` and `Publish`. Share candidate validation, lock installation, Git commit verification, and optional push. Use the same intent-specific continuation in fresh execution and resume.
+Mutating operations acquire the host lock, then the checkout lock, and share one active journal per updater state directory. The journal records the operation before building. Local activation verifies the boot, system profile and switch outcome. Publication can run on a coordinator without system profiles, sudo or a rebuild executable. [Entry and locking](src/main.rs) · [Operation-specific workflow](src/workflow.rs)
 
-| Intent | Authorized continuation after `LockInstalled` |
+After all candidate outputs are verified, publication rechecks the live baseline, installs the lock by preserving exchange and commits only `flake.lock`. It verifies the sole parent, changed path, file mode and blob. A flake using Git metadata can produce a different system from a clean commit. Publication therefore builds the selected outputs again from that immutable commit. For `--all-hosts` the clean inventory must also match the frozen candidate selection. [Clean-revision validation](src/workflow.rs#L815)
+
+| Durable publication phase | What resume can do |
 | --- | --- |
-| `ActivateLocal` | Switch to the one rooted closure, verify the switch and local system identity, then apply the recorded commit and push flags. |
-| `Publish` | Require complete selected-host evidence. Commit only `flake.lock`, verify the parent, changed path, file mode, and candidate blob, then validate the immutable revision before completion or optional push. |
+| `Built` or `LockInstallStarted` | Verify the build evidence and install the lock, or reconcile the exchange using the retained files. Ambiguous state requires inspection. |
+| `LockInstalled` | Proceed to the lock-only commit through the publication path. |
+| `Committed` | Start clean-revision validation using the existing commit. |
+| `RevisionValidated` | Complete locally or revalidate the binding and dispatch the first requested push. |
+| `Pushed` | Finish locally using the durable push receipt. |
 
-Keep the existing lock order and single active journal for the first release. This serializes publications by one updater account even across unrelated checkouts. It also preserves the current rules for locating a pending transaction and prevents overlapping local activation and publication through the same state directory. Discovery and build-only use the existing read-only mode locking. These locks are advisory, so live repository revalidation and upstream checks still apply.
-
-Version the journal and persist the intent, selection policy (explicit names or all), frozen host set, candidate digest, and verified host-to-closure results. Preserve checked lock exchange, including same-filesystem and metadata requirements and retention of the displaced original. Make phase validation, error messages, and GC-root retirement aware of the intent. Interpret supported older journals as local activation and preserve the existing manual-recovery rule for legacy push records whose original transport guarantees cannot be recovered.
-
-**Validate the commit a fleet consumer will use.** A dirty candidate checkout and a clean Git revision can produce different outputs when a flake uses `self.rev` or `self.dirtyRev`. After verifying the local commit, evaluate the selected toplevels at that immutable revision and realize any changed outputs. For `--all-hosts`, require the committed host set to match the validated candidate selection. Record successful revision validation before publishing or reporting completion. If the check fails, identify and retain the local commit and withhold the push. [Existing Git-metadata fixture](src/nix.rs)
-
-**Recover only from durable evidence.** A partial or interrupted set of builds cannot authorize installation. An interrupted lock exchange uses the existing file-identity reconciliation. An uncertain commit, hook, or dispatched push retains the journal for inspection. Resume from a verified local publish commit may finish pending revision validation or an authorized, undispatched push without recommitting. Publish recovery and diagnostics must work on a coordinator with no local NixOS system profile. [Workflow](src/workflow.rs) · [Git push semantics](https://git-scm.com/docs/git-push)
-
-## Incremental milestones and acceptance criteria
-
-| Milestone | Acceptance criteria |
-| --- | --- |
-| 1. Shared candidate and discovery | Real-Nix fixtures demonstrate physical candidate-lock visibility, absolute lookup despite package shadowing, dotted keys, and discovery with an unevaluable host value. Private source conversion is detected. Existing single-host CLI and VM cases retain their behavior. |
-| 2. Multi-host build-only | Two selected hosts observe the same lock digest after exactly one update invocation. A broken unselected host does not block the subset. A broken selected host or unrealizable architecture prevents success. The live lock, Git index and refs, and system profiles match their starting state. An integration run demonstrates foreign-system realization through a configured Nix builder. |
-| 3. Local publish and recovery | An ordinary user without usable activation tools produces a verified lock-only commit. Inject interruptions around build completion, lock exchange, commit, and revision validation. Resume rejects incomplete evidence, preserves unrelated edits, and never dispatches a switch for `Publish`. Older supported local journals follow their documented recovery paths. |
-| 4. Optional upstream publication | Local publish succeeds without an upstream. With `--push`, the configured branch receives the exact validated commit. Test a moved upstream, Git rejection, loss of the push result, and a flake whose clean-commit output differs from its dirty candidate. No uncertain push is replayed automatically. |
-
-Multi-host build-only is the first independently shippable feature. It exercises host discovery, candidate identity, and heterogeneous builds before extending live mutation or recovery. The disposable probe verified discovery semantics only. Multi-host realization, publication, and interruption handling are acceptance criteria for implementation.
+An interrupted build with uncertain child ownership, commit or hook, clean-revision validation, or dispatched push requires manual inspection. Failed clean-revision validation retains the commit and withholds the push. A later remote tip alone cannot establish the outcome of an earlier dispatch. The journal keeps the evidence needed to reconcile these cases. [Resume and manual recovery](README.md#resume-and-manual-recovery)

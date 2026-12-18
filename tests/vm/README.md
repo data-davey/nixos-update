@@ -1,7 +1,7 @@
 # VM integration testing
 
 The opt-in integration test exercises real NixOS builds, live activation,
-local Git pushes and recovery from interrupted transactions in a disposable
+multi-host publication, local Git pushes and recovery from interrupted transactions in a disposable
 QEMU guest. It does not switch the host system.
 
 ## Running the test
@@ -16,7 +16,8 @@ The guest is configured with 4096 MiB of RAM. Allow additional host memory
 and Nix store space for the target build dependencies. The host may need
 network access to obtain dependencies; the guest test is designed to run
 without external network access. Nix may reuse a previously successful
-test result. Use `--rebuild` when a fresh execution is required.
+test result. To repeat an already successful test, run
+`nix build .#nixos-vm-test --no-link -L --rebuild`.
 
 The GitHub and Gitea CI workflows expose this test through the opt-in
 `run_vm_test` workflow dispatch input. The Gitea VM job requires a runner
@@ -34,10 +35,19 @@ NIXOS_UPDATE_TEST_FOREIGN_SYSTEM=aarch64-linux \
   nix::foreign_builder_test -- --ignored --nocapture
 ```
 
-The check validates a fresh NixOS closure from an immutable fixture revision
-using the project's pinned Nixpkgs. It sets local build jobs to zero, roots
-and verifies the returned closure, and checks the target architecture in the
-system's Bash binary. The coordinator's system profiles stay intact.
+The coordinator evaluates a fresh NixOS system from an immutable fixture
+revision using the project’s pinned Nixpkgs. The test sets `--max-jobs 0`
+for the build, so configure a builder that advertises the target platform
+and is reachable by the coordinator’s Nix daemon. Substitutes can supply
+dependencies. A per-run marker makes the final system unique.
+
+Physical AArch64 hardware is optional. The passing run at `24f1ac7` used
+two x86_64 Linux guests with separate stores. The coordinator delegated
+over SSH to the builder, where QEMU user-mode emulation provided
+`aarch64-linux`. The test verified the registered closure, its GC root,
+the marker and the ELF architecture of Bash. It exercises building a
+foreign system. The activation scenarios below run on x86_64.
+[Recorded results](../../ENGINEERING_REVIEW.md#verification-scope)
 
 ## Architecture
 
@@ -110,8 +120,7 @@ test instrumentation in every activated target so the driver remains
 connected. Do not bypass the updater's system identity checks to make
 the fixture pass.
 
-This test covers the specified recovery boundaries on x86_64 with local
-bare repositories. It does not establish general crash recovery, service
-health, reboot success, remote SSH/HTTPS push support or AArch64 VM
-coverage. It complements rather than replaces the Rust tests and real
-Nix source and garbage-collection tests.
+The VM covers the listed recovery boundaries with local bare Git
+repositories. Its two host names refer to the same x86_64 configuration.
+Service health, reboot success, power loss, SSH/HTTPS Git push and native
+AArch64 activation remain outside these scenarios.

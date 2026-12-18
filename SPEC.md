@@ -1,12 +1,12 @@
 # nixos-update — implementation specification
 
-Status: v0.1 MVP contract, incorporating the remediation plan. The release remains gated on validation.
+This contract covers local activation, multi-host build validation and publication. The engineering review records the tested configurations and the remaining release evidence. [Verification scope](ENGINEERING_REVIEW.md#verification-scope)
 
 ## 1. Objective
 
-Build an open-source Rust CLI that updates a Git-managed NixOS flake, builds and activates the resulting system, commits the exact lock file used, and optionally pushes the commit to its supported configured upstream. The normal workflow requires one command within the supported operating model. Nix and Git remain the authoritative implementations; do not reimplement either.
+Update the inputs of a Git-managed NixOS flake and build the selected configurations against the same private candidate lock. A local NixOS update activates one verified closure. A Linux coordinator can instead publish a lock-only commit after validating the selected systems, and must validate the exact commit before reporting success or pushing it. The operator controls deployment.
 
-Initial target: a local NixOS workstation with `/etc/nixos`, a tracked `flake.nix` and `flake.lock`, and a configuration named `nixos`. Support other paths and configuration names without hard-coding user names, input names, Git hosting providers or branches. No cloud service, telemetry, daemon or scheduled execution.
+The default checkout is `/etc/nixos` and the default host for local update or build-only is the executing machine’s hostname. Publication requires explicit host selection. Git and Nix handle repository, build and transport operations.
 
 ## 2. CLI contract
 
@@ -35,31 +35,31 @@ Exit codes: 0 success (including no changes), 2 invalid arguments/configuration,
 
 ## 3. Preconditions and safety
 
-- Run as an ordinary user; elevate only the NixOS operation that requires it using sudo. Do not run the whole CLI as root. Reject root execution for MVP.
-- Resolve the canonical flake path; verify it is a Git repository root for MVP, and both flake files are tracked regular files. Reject symlinked lock files and unsupported repository layouts explicitly.
-- Require an entirely clean working tree, including staged and non-ignored untracked files, for a new transaction. Validate tracked bytes and ordinary file modes independently of porcelain. Reject linked worktrees, sparse or hidden index entries, submodules, in-progress Git operations, unsupported file types and content conversion. Never stash, reset, clean, checkout over changes or force-push.
+- Run the CLI as an ordinary user. Only local activation uses sudo. The CLI refuses root execution.
+- Resolve the flake path and verify that it is the Git repository root, with both flake files tracked as regular files. Reject symlinked lock files and unsupported repository layouts explicitly.
+- Require an entirely clean working tree, including staged and non-ignored untracked files, for a new transaction. Validate tracked bytes and ordinary file modes independently of porcelain. Reject linked worktrees, redirected common Git directories, sparse or hidden index entries, submodules, in-progress Git operations, unsupported file types and content conversion. Never stash, reset, clean, checkout over changes or force-push.
 - Require a named branch for mutating modes. When pushing, require a configured upstream on a supported Git remote. Read the configured upstream branch by its full ref at the bound endpoint, without updating tracking refs, and verify its tip equals local HEAD before modifying anything; refuse ahead, behind or diverged branches. Do not pull, merge or rebase automatically. Without --push, remote connectivity for the configuration repository is not required.
 - Use one designated ordinary updater account and one private state root per host. For mutation, acquire the host advisory lock before the repository lock and check the active host slot before Git preflight or network access. Other Git and Nix tools can bypass these advisory locks. Require a maintenance window for the system, checkout and upstream. Revalidate branch, HEAD, logical index, lock, worktree and system identity as appropriate at phase boundaries. Preserve conflicting or displaced data for recovery.
 - Require a writable repository and a private state directory on the same supported local Linux filesystem. Require no-clobber journal publication, directory sync and a preserving exchange for live lock installation. Refuse unsupported metadata, layout or unsafe state paths.
 - Use argv arrays, not shell interpolation. Treat input names, paths, host names and Git output as data. Validate inputs against the actual supported syntax; reject option-like values where unsafe. Never log credentials or environment secrets.
-- Record source and original Git/index identity, original and candidate lock bytes and hashes, selected host, branch and bound upstream, boot and system/profile generation identity, requested flags, intents and observed outcomes. Use durable, versioned state with restrictive permissions. Omit credentials and environment dumps.
+- Record source and original Git/index identity, original and candidate lock bytes and hashes, branch, requested flags, intents and observed outcomes. Record the bound upstream for a requested push. For activation, record the host, boot and system/profile generation identity. For publication, record the selection policy, frozen hosts and their candidate and clean-revision outputs. Use durable, versioned state with restrictive permissions. Omit credentials and environment dumps.
 - Do not claim cross-system atomicity: Git, Nix activation and remote pushes are independent side effects.
 
 ## 4. Workflow
 
 ### 4.1 Resolve candidate
 
-Use the installed Nix CLI to update inputs into a candidate lock without replacing the live lock. Investigate `nix flake update --output-lock-file PATH` (and positional input names for selective updates) against the supported Nix versions. Use a private temporary directory. Parse original and candidate JSON and compare semantic content, not only timestamps or short revisions. Include additions/removals and changes to rev, narHash, and other locked attributes, including transitive inputs. Resolve graph edges/follows correctly; use node IDs where human-friendly names cannot be determined. Never assume every input has a Git revision.
+Use the installed Nix CLI to update inputs into a candidate lock without replacing the live lock. Run `nix flake update --output-lock-file PATH` in the verified private checkout, passing positional input names for selective updates. Parse original and candidate JSON and compare semantic content, not only timestamps or short revisions. Include additions/removals and changes to rev, narHash, and other locked attributes, including transitive inputs. Resolve graph edges/follows correctly; use node IDs where human-friendly names cannot be determined. Never assume every input has a Git revision.
 
 Display old/new revision abbreviations where applicable. If unchanged, exit successfully with no rebuild, commit or push (unless resuming an existing transaction). --check and --dry-run stop here; remove temporary files. --dry-run additionally prints the intended phases and target configuration.
 
 ### 4.2 Build and activate
 
-Both build modes evaluate a private Git materialisation of the original commit with the candidate bytes at the actual `flake.lock` path. Preserve the supported Git-source metadata and test equivalence against a disposable live candidate. Reject mutable external inputs and unproven relative-input layouts. Use pure locked evaluation with no implicit lock-file updates or flake configuration changes. Build-only leaves the live repository and system untouched.
+Local update, build-only and publish evaluate a private Git materialisation of the original commit with the candidate bytes at the actual `flake.lock` path. Preserve the supported Git-source metadata and test equivalence against a disposable live candidate. Reject mutable external inputs and unproven relative-input layouts. Use pure locked evaluation with no implicit lock-file updates or flake configuration changes. Build-only leaves the live repository and system untouched.
 
 `--list-hosts` enumerates the keys of the exact top-level `nixosConfigurations` output using the verified committed source and its existing lock. Discovery skips input resolution and does not force individual configuration values. For changed inputs, build-only discovers keys in the candidate, validates the complete selection before building, and checks every selected system sequentially using the same source and lock. Treat dotted names as single keys. Reject unknown and unsupported names and empty all-host selections. Verify each rooted output against the configured local Nix store without invoking target binaries. Report verified, failed and unbuilt hosts as applicable. An unchanged-input result makes no host validation claim.
 
-In normal mode, build, verify and root the exact local-store closure before touching the live lock. Revalidate the original Git, lock and system baseline, then install the candidate by preserving exchange on a supported filesystem. Verify both sides and retain the displaced file. A build failure leaves the original live lock untouched. After install intent, conflicting or uncertain state requires reconciliation. There is no automatic restore write.
+In normal mode, build, verify and root the exact local-store closure before touching the live lock. Revalidate the original Git, lock and system baseline, then install the candidate by preserving exchange on a supported filesystem. Verify both sides and retain the displaced file. A candidate build failure leaves the original live lock untouched. After install intent, conflicting or uncertain state requires reconciliation. There is no automatic restore write.
 
 Immediately before activation, verify the original boot, generation/profile and current-system identity. Use trusted `nixos-rebuild switch --store-path` with the recorded closure and narrow sudo invocation. Persist activation intent before dispatch. Record verified activation only with an observed successful exit and independent confirmation of both system targets at the expected closure. Link equality alone cannot establish successful activation. Service health and reboot are separate observations. On failure or uncertainty, retain the journal and provide manual guidance without switching or rolling back automatically.
 
@@ -71,7 +71,7 @@ With --no-commit, leave the updated lock deliberately uncommitted and report tha
 
 ### 4.4 Push
 
-With --push, let Git handle SSH, HTTPS or local transport and authentication from the checkout. Require one push destination on a non-mirror remote. Recheck the configured upstream, effective push URL digest and original tip before dispatch. Send only the verified commit ID to the full upstream branch ref without force, tag following or submodule pushes. Record Git’s successful exit as the push receipt. Preserve activation, local commit and journal on rejection or uncertainty.
+With --push, let Git handle SSH, HTTPS or local transport and authentication from the checkout. Require one push destination on a non-mirror remote. Recheck the configured upstream, effective push URL digest and original tip before dispatch. Send only the verified commit ID to the full upstream branch ref without force, tag following or submodule pushes. Record Git’s successful exit as the push receipt. On rejection or uncertainty retain the local commit and journal for reconciliation. For a local update, the system has already switched.
 
 ### 4.5 Publish
 
@@ -79,7 +79,7 @@ Build and root every selected candidate closure before installing the lock by pr
 
 ## 5. Recovery and transaction state
 
-Use durable intent and observed outcome for each side effect. The main path is Prepared, BuildStarted, Built, LockInstallStarted, LockInstalled, ActivationStarted, Activated, CommitStarted, Committed, PushStarted, Pushed and Completed, with branches for Aborted, RecoveryRequired and modes that omit commit or push. See the [operational recovery instructions](README.md#resume-and-manual-recovery).
+Use durable intent and observed outcome for each side effect. The local activation path with commit and push is Prepared, BuildStarted, Built, LockInstallStarted, LockInstalled, ActivationStarted, Activated, CommitStarted, Committed, PushStarted, Pushed and Completed, with branches for Aborted, RecoveryRequired and modes that omit commit or push. See the [operational recovery instructions](README.md#resume-and-manual-recovery).
 
 Record the operation before dispatching a build. For publish, proceed from LockInstalled directly to CommitStarted. Committed permits first clean revision validation. RevisionValidationStarted records its intent, and RevisionValidated permits local completion or the first requested push. A failed or interrupted validation requires inspection. Local activation retains its switch phases and can proceed from Committed to its first requested push. Abort, reconciliation and diagnostics follow the recorded operation.
 
@@ -89,25 +89,13 @@ Sync the directories that make the state path reachable, then publish a complete
 
 ## 6. Architecture
 
-Rust stable, edition 2024; use Cargo with committed Cargo.lock. Suggested crates: clap (derive), serde, serde_json, thiserror, tempfile, sha2, and a suitable advisory file-lock implementation (standard library if supported by MSRV). Choose and document MSRV after checking dependency requirements. Use standard library process execution; no async runtime needed. Keep dependencies minimal.
+The CLI uses Rust edition 2024 with a minimum Rust version of 1.85 and a committed Cargo lock file. The flake supplies the development shell, native packages and x86_64 VM test. [Cargo manifest](Cargo.toml) · [Flake](flake.nix)
 
-Suggested modules: `cli`, `config`, `git`, `nix`, `lockfile`, `transaction`, `workflow`, `output`, `error`. Expose a command-runner abstraction for deterministic tests; The production runner captures machine-readable Git and Nix results and supervises interactive children. Report subprocess status and safe diagnostics. Omit raw output when it may contain secrets. Use typed phase-specific errors. Keep privileged operations narrowly scoped. Prefer structured state transitions over one large main function.
+The entry point routes CLI modes. The Git and Nix modules prepare and verify source and outputs, the lockfile module compares input graphs, and the repository lock serialises cooperating invocations. The workflow executes phase-specific effects and the transaction module persists the evidence needed to resume them. The command runner supervises subprocesses and supports deterministic fault injection in tests. [Entry point](src/main.rs) · [Workflow](src/workflow.rs) · [Journal](src/transaction.rs) · [Runner](src/command.rs)
 
 ## 7. User-facing output
 
-Show selected flake, host, mode, input changes, build outcome, generation/closure, commit ID and push destination/status. Clearly distinguish no changes, activated but uncommitted, committed but unpushed, and fully synchronised. Never claim success for an unverified phase. Use plain readable output when redirected; colour optional. Example (illustrative):
-
-```text
-$ nixos-update --push
-Flake: /etc/nixos#nixos
-Git: clean; upstream matches HEAD
-Updates: nixpkgs abc1234 -> def5678
-Build: successful
-Activation: verified
-Commit: 123abcd
-Push: accepted by origin refs/heads/main
-Complete: activated, committed and pushed.
-```
+Discovery prints committed host names, one per line. Build-only and publish report the hosts they verified. An unchanged-input result ends the update without claiming host validation. After a mutation, report the last verified effect and any retained state that requires inspection. Publish reports candidate builds separately from clean-revision builds.
 
 ## 8. Testing and acceptance criteria
 
@@ -117,31 +105,28 @@ Integration tests: temporary Git repositories with local bare remotes; fake Nix/
 
 1. Happy path: default update, build, activate and commit only the lock without upstream access; with --push, remote lock equals activated lock.
 2. No changes: no build, commit or push.
-3. Dirty/staged/untracked tree, detached HEAD, missing upstream, remote divergence: stop without mutation.
+3. Reject a dirty checkout or detached HEAD for a fresh mutation. A requested push also requires a configured upstream at the starting commit.
 4. Selective update: correct argv and actual candidate diff, including any necessary transitive updates.
 5. Check/dry-run/build-only: live lock, Git refs/index and current system unchanged.
-6. Build failure leaves the live lock byte-for-byte unchanged, with no activation, commit or push.
+6. Candidate build failure leaves the live lock byte-for-byte unchanged, with no activation, commit or push.
 7. Activation failure or mismatched closure: no commit/push; durable recovery state.
-8. Commit failure: system remains activated; candidate and journal retained.
+8. A failed commit retains the candidate and journal. Local activation has already switched. Publication preserves the coordinator’s system.
 9. Push rejection/network failure: local commit retained; resume does not rebuild or recommit.
 10. Interruptions before/after each side effect: reconcile or stop safely; no duplicate commit.
 11. Participating invocations contend for advisory ownership. Inject external edits at observed boundaries and verify refusal or preservation of the exact displaced object followed by a stop.
 12. --no-commit, --no-push and --push: exact documented side effects and conflicts.
 13. Paths with spaces, option-like malicious inputs, non-default host/branch/remote, hook/signing failures.
+14. Discovery uses the committed inventory. A changed candidate uses one physical lock for all selected builds. Reject invalid selections before the first build and preserve the live checkout on partial failure.
+15. Publish recovery follows the journaled operation. Verify the exact clean commit for all selected hosts before completing locally or pushing. A failed validation retains the commit for inspection. An uncertain dispatched push requires manual reconciliation.
+16. The configured-builder test realises a foreign NixOS target and checks its registered, rooted closure and ELF architecture on the coordinator.
 
-Add opt-in NixOS VM tests for actual candidate evaluation, build, activation and generation verification. Document that mock tests alone do not validate NixOS integration. Test with the Nix versions explicitly supported by the project.
+The opt-in x86_64 VM exercises actual NixOS activation, publication and interruption recovery. The foreign-builder check runs separately. [Integration test guide](tests/vm/README.md)
 
-## 9. Deliverables and implementation order
+## 9. Distribution and release
 
-- Cargo.toml, Cargo.lock, modular Rust source, unit/integration tests.
-- flake.nix and tracked flake.lock exporting package and devShell; checks for formatting, lint and tests as appropriate. No hard-coded personal configuration.
-- README with installation, usage, requirements, modes, limitations, permissions, recovery and examples.
-- CI running `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, and Nix package/check builds where available. Keep CI provider choice independent of runtime Git hosting.
-- The maintainer selected the GNU General Public License, version 3 or later (`GPL-3.0-or-later`). Record third-party notices for the distribution before release.
+The flake provides native packages for x86_64 and AArch64 Linux, an AArch64 cross package on x86_64, development shells and package checks. The GitHub and Gitea workflows define formatting, lint, test and package checks and an opt-in x86_64 VM job. The project uses GPL-3.0-or-later. [Flake outputs](flake.nix) · [Testing and CI](README.md#testing-and-ci) · [Licence](COPYING) · [Release follow-up](REMEDIATION_PLAN.md#remaining-release-work)
 
-Implement incrementally: CLI/runner and Git preflight; candidate resolution/diff; build and activation; commit/push; recovery and fault-injection tests; packaging/documentation. First verify actual Nix/NixOS CLI behavior against upstream documentation and integration tests, especially alternate lock handling, locked evaluation and activation. Do not invent flags or mark untested behavior as working. If a proposed command cannot meet the safety contract, document the blocker and implement a safe supported alternative or fail closed.
-
-## 10. Non-goals / future work
+## 10. Scope limits
 
 No multi-host fleet deployment, automatic scheduling, package-level updates, automatic merge/rebase, unattended privilege escalation, remote builders management, automatic reboot, automatic health-check rollback or GUI in v0.1.
 
