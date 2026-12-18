@@ -177,6 +177,100 @@ exec git "$@"
 }
 
 #[test]
+fn input_resolution_rate_limits_are_reported_safely() {
+    if rerun_unprivileged("input_resolution_rate_limits_are_reported_safely") {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("checkout");
+    let state = fixture.path().join("state");
+    fs::create_dir(&repo).unwrap();
+    let commands = FixtureCommands::new(fixture.path());
+    commands.initialize_checkout(&repo);
+    let script = commands.bin.join("nix");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+test "$1 $2" = 'flake update' || exit 91
+echo "unable to download 'https://user:fixture-secret@api.github.com/private-path'" >&2
+echo 'Authorization: Bearer fixture-token' >&2
+echo "$FIXTURE_DIAGNOSTIC" >&2
+if [ "$FIXTURE_EXIT" = 0 ]; then cp flake.lock "$6" || exit 92; fi
+exit "$FIXTURE_EXIT"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let resolve = |args: &[&str], diagnostic: &str, exit: &str| {
+        let output = commands
+            .updater()
+            .env("XDG_STATE_HOME", &state)
+            .env("FIXTURE_DIAGNOSTIC", diagnostic)
+            .env("FIXTURE_EXIT", exit)
+            .arg("--flake")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for private in [
+                "https://",
+                "private-path",
+                "fixture-secret",
+                "Authorization",
+                "fixture-token",
+                diagnostic,
+            ] {
+                assert!(!text.contains(private), "subprocess diagnostics leaked");
+            }
+        }
+        output
+    };
+    for (args, diagnostic) in [
+        (&[][..], "HTTP error 403: API rate limit exceeded for test"),
+        (
+            &["--check"],
+            r#"{"message":"You have exceeded a secondary rate limit."}"#,
+        ),
+        (&["--dry-run"], "HTTP error 429"),
+        (&["--build-only"], "HTTP/2 429"),
+        (
+            &["--publish", "--all-hosts"],
+            "HTTP 403 Forbidden\nX-RateLimit-Remaining: 0",
+        ),
+    ] {
+        let output = resolve(args, diagnostic, "1");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(4), "{args:?}: {error}");
+        assert!(
+            error.contains("rate limit")
+                && error.contains("retrying")
+                && error.contains("access-tokens"),
+            "{error}"
+        );
+    }
+    for diagnostic in [
+        "HTTP error 403: Resource not accessible by integration\nX-RateLimit-Remaining: 42",
+        "revision 429 does not exist",
+    ] {
+        let output = resolve(&["--check"], diagnostic, "1");
+        assert_eq!(output.status.code(), Some(4));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("diagnostics withheld"));
+    }
+    let cached = resolve(
+        &["--check"],
+        "warning: API rate limit exceeded; using cached input",
+        "0",
+    );
+    assert!(cached.status.success());
+    assert!(String::from_utf8_lossy(&cached.stdout).contains("Inputs: no changes"));
+    assert!(cached.stderr.is_empty());
+    assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
+    assert!(!state.join("nixos-update/active").exists());
+}
+
+#[test]
 fn read_only_modes_preserve_live_git_and_reject_unknown_selector() {
     if rerun_unprivileged("read_only_modes_preserve_live_git_and_reject_unknown_selector") {
         return;

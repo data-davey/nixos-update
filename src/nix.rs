@@ -182,6 +182,46 @@ fn eval_host_names<R: CommandRunner>(
     Ok(hosts)
 }
 
+fn resolution_diagnostics(stderr: &[u8]) -> String {
+    let diagnostic = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let rate_limited = diagnostic.lines().any(|line| {
+        line.contains("rate limit exceeded")
+            || line.contains("exceeded a rate limit")
+            || line.contains("rate limit reached")
+            || line.contains("primary rate limit")
+            || line.contains("secondary rate limit")
+            || line.contains("too many requests")
+            || line.split_once(':').is_some_and(|(header, value)| {
+                header.trim() == "x-ratelimit-remaining" && value.trim() == "0"
+            })
+            || has_http_429(line)
+    });
+    if rate_limited {
+        return "The input provider reported a rate limit. Wait for the limit to reset before retrying. \
+                For unauthenticated GitHub API requests, configure Nix's access-tokens setting for github.com to use the authenticated quota."
+            .into();
+    }
+    crate::command::redacted_diagnostics(stderr)
+}
+
+fn has_http_429(line: &str) -> bool {
+    let mut words = line.split_ascii_whitespace().peekable();
+    while let Some(word) = words.next() {
+        if word == "http" {
+            words.next_if_eq(&"error");
+        } else if !word.starts_with("http/") {
+            continue;
+        }
+        if words
+            .peek()
+            .is_some_and(|code| code.trim_end_matches([':', ',']) == "429")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn resolve<R: CommandRunner>(
     runner: &R,
     source: PreparedSource,
@@ -213,7 +253,7 @@ pub fn resolve<R: CommandRunner>(
     if output.code != Some(0) {
         return Err(CandidateError::Update {
             status: output.termination(),
-            stderr: crate::command::redacted_diagnostics(&output.stderr),
+            stderr: resolution_diagnostics(&output.stderr),
         });
     }
     let lock = fs::read(&candidate_path)?;
