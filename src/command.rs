@@ -258,6 +258,7 @@ impl SystemRunner {
         let mut cancellation = None;
         let mut exited = None;
         loop {
+            crate::progress::heartbeat(Instant::now());
             let stdout_open = stdout.drain().map_err(monitor_error)?;
             let stderr_open = stderr.drain().map_err(monitor_error)?;
             if exited.is_none() {

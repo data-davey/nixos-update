@@ -233,7 +233,7 @@ exit "$FIXTURE_EXIT"
             &["--check"],
             r#"{"message":"You have exceeded a secondary rate limit."}"#,
         ),
-        (&["--dry-run"], "HTTP error 429"),
+        (&["--dry-run", "--verbose"], "HTTP error 429"),
         (&["--build-only"], "HTTP/2 429"),
         (
             &["--publish", "--all-hosts"],
@@ -265,7 +265,26 @@ exit "$FIXTURE_EXIT"
     );
     assert!(cached.status.success());
     assert!(String::from_utf8_lossy(&cached.stdout).contains("Inputs: no changes"));
-    assert!(cached.stderr.is_empty());
+    let messages = String::from_utf8_lossy(&cached.stderr);
+    assert!(
+        messages.find("Resolve flake inputs...").unwrap()
+            < messages.find("Detect input changes completed").unwrap()
+    );
+    assert!(
+        messages.find("Detect input changes completed").unwrap()
+            < messages.find("Resolve flake inputs completed").unwrap()
+    );
+    assert!(!messages.contains("Build candidate"));
+    let quiet = resolve(&["--quiet", "--check"], "hidden diagnostic", "0");
+    assert!(quiet.status.success());
+    assert_eq!(String::from_utf8_lossy(&quiet.stderr).lines().count(), 1);
+    assert!(String::from_utf8_lossy(&quiet.stdout).contains("Inputs: no changes"));
+    assert_eq!(
+        resolve(&["--quiet", "--verbose"], "hidden diagnostic", "0")
+            .status
+            .code(),
+        Some(2)
+    );
     assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
     assert!(!state.join("nixos-update/active").exists());
 }
@@ -523,6 +542,7 @@ esac
             .env("XDG_STATE_HOME", &state)
             .env("FIXTURE", &root)
             .env("SCENARIO", scenario)
+            .env("NO_COLOR", "1")
             .arg("--flake")
             .arg(&repo)
             .args(args)
@@ -562,6 +582,17 @@ esac
         "update\ndiscover\nbuild db.prod\nverify\nbuild web\nverify\n"
     );
     assert!(String::from_utf8_lossy(&built.stdout).contains("Build-only: verified db.prod, web."));
+    let progress = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        progress
+            .find("[1/2] Build candidate system db.prod completed")
+            .unwrap()
+            < progress
+                .find("[2/2] Build candidate system web...")
+                .unwrap()
+    );
+    assert!(progress.contains("NixOS unavailable | configured kernel unavailable"));
+    assert!(!progress.contains('\x1b'));
     let (all, all_calls) = cli(&["--build-only", "--all-hosts"], "available");
     assert!(all.status.success(), "{all:?}");
     assert_eq!(all_calls, calls);
@@ -574,6 +605,8 @@ esac
     );
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(stderr.contains("Build failed for missing-builder"));
+    assert!(stderr.contains("Build candidate system missing-builder failed"));
+    assert!(!stderr.contains("Build candidate system missing-builder completed"));
     assert!(stderr.contains("Verified hosts: db.prod"));
     assert!(stderr.contains("Unbuilt hosts: web"));
     for (args, scenario) in [

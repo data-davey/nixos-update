@@ -254,7 +254,7 @@ impl NodeChange {
                             != after.and_then(|value| value.get(*key))
                     })
                     .filter(move |key| !(section == "locked" && key.as_str() == "rev"))
-                    .map(move |key| format!("{section}.{key}"))
+                    .map(move |key| format!("{section}.{}", safe_label(key)))
             })
             .collect::<Vec<_>>();
         let suffix = if changed.is_empty() {
@@ -262,7 +262,7 @@ impl NodeChange {
         } else {
             format!(" (changed {})", changed.join(", "))
         };
-        format!("{}: {} -> {}{}", self.label, old, new, suffix)
+        format!("{}: {} -> {}{}", safe_label(&self.label), old, new, suffix)
     }
 }
 
@@ -287,8 +287,27 @@ fn describe(node: &Option<Value>) -> String {
     }
 }
 
+fn safe_label(label: &str) -> &str {
+    if label.len() <= 256
+        && label.split('/').all(crate::cli::valid_host_name)
+        && !label.contains("ghp_")
+        && !label.contains("github_pat_")
+    {
+        label
+    } else {
+        "[withheld]"
+    }
+}
 fn abbreviate(rev: &str) -> String {
-    rev.chars().take(8).collect()
+    if rev
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"+/-=".contains(&b))
+        && !rev.starts_with("gh")
+    {
+        rev.chars().take(8).collect()
+    } else {
+        "[withheld]".into()
+    }
 }
 
 #[cfg(test)]

@@ -34,8 +34,8 @@ pub enum CandidateError {
     Update { status: String, stderr: String },
     #[error("Nix command could not be started: {0}")]
     Spawn(String),
-    #[error("unknown or unsupported input selector {0:?}")]
-    Selector(String),
+    #[error("unknown or unsupported input selector")]
+    Selector,
     #[error(transparent)]
     Lockfile(#[from] LockfileError),
 }
@@ -163,23 +163,25 @@ fn eval_host_names<R: CommandRunner>(
     flake_ref: &str,
     flake: &Path,
 ) -> Result<Vec<String>, DiscoveryError> {
-    let spec = CommandSpec::new("nix")
-        .args(["eval", "--json", "--apply", "builtins.attrNames"])
-        .args(LOCKED_EVALUATION)
-        .args([format!("{flake_ref}#.nixosConfigurations")])
-        .cwd(flake);
-    let output = runner.run_streamed(&spec)?;
-    if output.code != Some(0) {
-        return Err(DiscoveryError::Eval {
-            status: output.termination(),
-            stderr: crate::command::redacted_diagnostics(&output.stderr),
-        });
-    }
-    let mut hosts: Vec<String> =
-        serde_json::from_slice(&output.stdout).map_err(|_| DiscoveryError::InvalidOutput)?;
-    hosts.sort_unstable();
-    hosts.dedup();
-    Ok(hosts)
+    crate::progress::operation("Discover configurations", || {
+        let spec = CommandSpec::new("nix")
+            .args(["eval", "--json", "--apply", "builtins.attrNames"])
+            .args(LOCKED_EVALUATION)
+            .args([format!("{flake_ref}#.nixosConfigurations")])
+            .cwd(flake);
+        let output = runner.run_streamed(&spec)?;
+        if output.code != Some(0) {
+            return Err(DiscoveryError::Eval {
+                status: output.termination(),
+                stderr: crate::command::redacted_diagnostics(&output.stderr),
+            });
+        }
+        let mut hosts: Vec<String> =
+            serde_json::from_slice(&output.stdout).map_err(|_| DiscoveryError::InvalidOutput)?;
+        hosts.sort_unstable();
+        hosts.dedup();
+        Ok(hosts)
+    })
 }
 
 fn resolution_diagnostics(stderr: &[u8]) -> String {
@@ -227,49 +229,53 @@ pub fn resolve<R: CommandRunner>(
     source: PreparedSource,
     input_names: &[String],
 ) -> Result<Candidate, CandidateError> {
-    let flake = &source.path;
-    let physical_lock = flake.join("flake.lock");
-    let original = LockGraph::read(&physical_lock)?;
-    original.validate_snapshot_inputs()?;
-    for name in input_names {
-        if !original.has_selector(name) {
-            return Err(CandidateError::Selector(name.clone()));
+    crate::progress::operation("Resolve flake inputs", || {
+        let flake = &source.path;
+        let physical_lock = flake.join("flake.lock");
+        let original = LockGraph::read(&physical_lock)?;
+        original.validate_snapshot_inputs()?;
+        for name in input_names {
+            if !original.has_selector(name) {
+                return Err(CandidateError::Selector);
+            }
         }
-    }
-    let candidate_path = flake.with_file_name("candidate.lock");
-    let mut args: Vec<OsString> = vec![
-        "flake".into(),
-        "update".into(),
-        "--flake".into(),
-        flake.as_os_str().to_owned(),
-        "--output-lock-file".into(),
-        candidate_path.as_os_str().to_owned(),
-    ];
-    args.push("--no-accept-flake-config".into());
-    args.extend(input_names.iter().map(OsString::from));
-    let output = runner
-        .run_streamed(&CommandSpec::new("nix").args(args).cwd(flake))
-        .map_err(|e| CandidateError::Spawn(e.to_string()))?;
-    if output.code != Some(0) {
-        return Err(CandidateError::Update {
-            status: output.termination(),
-            stderr: resolution_diagnostics(&output.stderr),
-        });
-    }
-    let lock = fs::read(&candidate_path)?;
-    let graph = LockGraph::parse(&lock)?;
-    graph.validate_snapshot_inputs()?;
-    let changes = original.diff(&graph);
-    if !changes.is_empty() {
-        // Input resolution should write only the separate output lock. Check
-        // the baseline before replacing the lock in the source used for builds.
-        source.verify(runner, false)?;
-        fs::write(&physical_lock, &lock)?;
-    }
-    Ok(Candidate {
-        changes,
-        lock,
-        source,
+        let candidate_path = flake.with_file_name("candidate.lock");
+        let mut args: Vec<OsString> = vec![
+            "flake".into(),
+            "update".into(),
+            "--flake".into(),
+            flake.as_os_str().to_owned(),
+            "--output-lock-file".into(),
+            candidate_path.as_os_str().to_owned(),
+        ];
+        args.push("--no-accept-flake-config".into());
+        args.extend(input_names.iter().map(OsString::from));
+        let output = runner
+            .run_streamed(&CommandSpec::new("nix").args(args).cwd(flake))
+            .map_err(|e| CandidateError::Spawn(e.to_string()))?;
+        if output.code != Some(0) {
+            return Err(CandidateError::Update {
+                status: output.termination(),
+                stderr: resolution_diagnostics(&output.stderr),
+            });
+        }
+        let lock = fs::read(&candidate_path)?;
+        let detection = crate::progress::begin("Detect input changes");
+        let graph = LockGraph::parse(&lock)?;
+        graph.validate_snapshot_inputs()?;
+        let changes = original.diff(&graph);
+        detection.done();
+        if !changes.is_empty() {
+            // Input resolution should write only the separate output lock. Check
+            // the baseline before replacing the lock in the source used for builds.
+            source.verify(runner, false)?;
+            fs::write(&physical_lock, &lock)?;
+        }
+        Ok(Candidate {
+            changes,
+            lock,
+            source,
+        })
     })
 }
 
@@ -278,66 +284,70 @@ pub fn materialize<R: CommandRunner>(
     flake: &Path,
     head: &str,
 ) -> io::Result<PreparedSource> {
-    let temp = tempfile::Builder::new()
-        .prefix("nixos-update-source-")
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .tempdir()?;
-    let source = fs::canonicalize(temp.path())?.join("source");
-    for spec in [
-        CommandSpec::new("git")
-            .args([
-                "-c",
-                "init.templateDir=/dev/null",
-                "clone",
-                "--no-local",
-                "--no-checkout",
-                "--",
-            ])
-            .args([flake.as_os_str(), source.as_os_str()])
-            .isolated_git(),
-        CommandSpec::new("git")
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "checkout",
-                "--detach",
-                head,
-            ])
-            .cwd(&source)
-            .isolated_git(),
-    ] {
-        let result = runner.run(&spec)?;
-        if result.code != Some(0) {
-            return Err(io::Error::other(
-                "could not materialise the recorded Git commit",
-            ));
+    crate::progress::operation("Prepare isolated source", || {
+        let temp = tempfile::Builder::new()
+            .prefix("nixos-update-source-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()?;
+        let source = fs::canonicalize(temp.path())?.join("source");
+        for spec in [
+            CommandSpec::new("git")
+                .args([
+                    "-c",
+                    "init.templateDir=/dev/null",
+                    "clone",
+                    "--no-local",
+                    "--no-checkout",
+                    "--",
+                ])
+                .args([flake.as_os_str(), source.as_os_str()])
+                .isolated_git(),
+            CommandSpec::new("git")
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "checkout",
+                    "--detach",
+                    head,
+                ])
+                .cwd(&source)
+                .isolated_git(),
+        ] {
+            let result = runner.run(&spec)?;
+            if result.code != Some(0) {
+                return Err(io::Error::other(
+                    "could not materialise the recorded Git commit",
+                ));
+            }
         }
-    }
-    let prepared = PreparedSource {
-        _temp: temp,
-        path: source,
-        head: head.to_owned(),
-    };
-    prepared.verify(runner, false)?;
-    Ok(prepared)
+        let prepared = PreparedSource {
+            _temp: temp,
+            path: source,
+            head: head.to_owned(),
+        };
+        prepared.verify(runner, false)?;
+        Ok(prepared)
+    })
 }
 
 pub fn verify_build_capabilities<R: CommandRunner>(runner: &R) -> Result<(), BuildError> {
-    let result = runner
-        .run(&CommandSpec::new("nix").args(["build", "--no-accept-flake-config", "--help"]))
-        .map_err(|err| BuildError::Spawn(err.to_string()))?;
-    let help = String::from_utf8_lossy(&result.stdout);
-    for option in [
-        "--out-link",
-        "--print-out-paths",
-        "--no-update-lock-file",
-        "--no-write-lock-file",
-    ] {
-        if result.code != Some(0) || !help.contains(option) {
-            return Err(BuildError::UnsupportedCapability(option));
+    crate::progress::operation("Check build capabilities", || {
+        let result = runner
+            .run(&CommandSpec::new("nix").args(["build", "--no-accept-flake-config", "--help"]))
+            .map_err(|err| BuildError::Spawn(err.to_string()))?;
+        let help = String::from_utf8_lossy(&result.stdout);
+        for option in [
+            "--out-link",
+            "--print-out-paths",
+            "--no-update-lock-file",
+            "--no-write-lock-file",
+        ] {
+            if result.code != Some(0) || !help.contains(option) {
+                return Err(BuildError::UnsupportedCapability(option));
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn materialize_revision<R: CommandRunner>(
@@ -431,10 +441,12 @@ pub fn verify_rooted_closure<R: CommandRunner>(
     closure: &Path,
     root: &Path,
 ) -> Result<(), BuildError> {
-    if !is_rooted_system_closure(closure, root) {
-        return Err(BuildError::InvalidClosure);
-    }
-    verify_registered_closure(runner, closure, None)
+    crate::progress::operation("Verify rooted candidate closure", || {
+        if !is_rooted_system_closure(closure, root) {
+            return Err(BuildError::InvalidClosure);
+        }
+        verify_registered_closure(runner, closure, None)
+    })
 }
 
 pub fn verify_registered_closure<R: CommandRunner>(

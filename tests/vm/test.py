@@ -18,10 +18,14 @@ def test_build_only():
         PROFILE_BEFORE=$(readlink /nix/var/nix/profiles/system)
 
         HOSTS=$(su - updater -c 'nixos-update --flake /home/updater/target --list-hosts')
+        su - updater -c 'nixos-update --flake /home/updater/target --list-hosts' 2>&1 \
+          | grep -F 'Discover configurations completed'
         test "$HOSTS" = "$(printf 'vm\nvm.peer\n')"
         su - updater -c \
           'nixos-update --flake /home/updater/target --build-only --all-hosts --input test-input' \
-          | grep -Fx 'Build-only: verified vm, vm.peer.'
+          2>/tmp/build-progress | grep -Fx 'Build-only: verified vm, vm.peer.'
+        grep -F '[2/2] Build candidate system vm.peer completed' /tmp/build-progress
+        grep -E 'Validated vm.peer: .+ \| NixOS [0-9]+.*configured kernel [0-9]+' /tmp/build-progress
 
         test "$LOCK_BEFORE" = "$(sha256sum /home/updater/target/flake.lock)"
         test "$INDEX_BEFORE" = "$(sha256sum /home/updater/target/.git/index)"
