@@ -77,45 +77,47 @@ pub fn revalidate<R: CommandRunner>(
     expected_lock_hash: &str,
     lock_may_be_modified: bool,
 ) -> Result<(), RevalidationError> {
-    verify_git_directory(runner, root)?;
-    let head = git_text(runner, root, ["rev-parse", "HEAD"])?;
-    let branch = current_branch(runner, root)?;
-    let index = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
-    let staged = git_bytes(
-        runner,
-        root,
-        ["diff-index", "--cached", "--name-only", "-z", &head, "--"],
-    )?;
-    if !staged.is_empty() {
-        return Err(RevalidationError::Conflict);
-    }
-    verify_source(runner, root, lock_may_be_modified)?;
-    let lock = fs::read(root.join("flake.lock"))
-        .map_err(|e| PreflightError::Git(format!("cannot read flake.lock: {e}")))?;
-    let status = git_bytes(
-        runner,
-        root,
-        [
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-        ],
-    )?;
-    let expected_status: &[u8] = if lock_may_be_modified {
-        b" M flake.lock\n"
-    } else {
-        b""
-    };
-    if head != snapshot.head
-        || branch != snapshot.branch
-        || hash(&index) != snapshot.index_hash
-        || hash(&lock) != expected_lock_hash
-        || status != expected_status
-    {
-        return Err(RevalidationError::Conflict);
-    }
-    Ok(())
+    crate::progress::operation("Verify repository concurrency", || {
+        verify_git_directory(runner, root)?;
+        let head = git_text(runner, root, ["rev-parse", "HEAD"])?;
+        let branch = current_branch(runner, root)?;
+        let index = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
+        let staged = git_bytes(
+            runner,
+            root,
+            ["diff-index", "--cached", "--name-only", "-z", &head, "--"],
+        )?;
+        if !staged.is_empty() {
+            return Err(RevalidationError::Conflict);
+        }
+        verify_source(runner, root, lock_may_be_modified)?;
+        let lock = fs::read(root.join("flake.lock"))
+            .map_err(|e| PreflightError::Git(format!("cannot read flake.lock: {e}")))?;
+        let status = git_bytes(
+            runner,
+            root,
+            [
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+        )?;
+        let expected_status: &[u8] = if lock_may_be_modified {
+            b" M flake.lock\n"
+        } else {
+            b""
+        };
+        if head != snapshot.head
+            || branch != snapshot.branch
+            || hash(&index) != snapshot.index_hash
+            || hash(&lock) != expected_lock_hash
+            || status != expected_status
+        {
+            return Err(RevalidationError::Conflict);
+        }
+        Ok(())
+    })
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -128,67 +130,69 @@ pub fn preflight<R: CommandRunner>(
     require_branch: bool,
     require_upstream: bool,
 ) -> Result<GitState, PreflightError> {
-    let root = fs::canonicalize(flake).map_err(|source| PreflightError::Path {
-        path: flake.to_path_buf(),
-        source,
-    })?;
-    if has_git_overrides(require_upstream) {
-        return Err(PreflightError::Git(
-            "inherited Git environment overrides are unsupported".into(),
-        ));
-    }
-    verify_git_directory(runner, &root)?;
-    let git_root = git_path(runner, &root, ["rev-parse", "--show-toplevel"])?;
-    let canonical_git_root =
-        fs::canonicalize(git_root).map_err(|e| PreflightError::Git(e.to_string()))?;
-    if canonical_git_root != root {
-        return Err(PreflightError::NotRepositoryRoot(root));
-    }
-
-    for (name, path) in [
-        ("flake.nix", root.join("flake.nix")),
-        ("flake.lock", root.join("flake.lock")),
-    ] {
-        let metadata =
-            fs::symlink_metadata(&path).map_err(|_| PreflightError::InvalidFlakeFile(name))?;
-        if !metadata.file_type().is_file() {
-            return Err(PreflightError::InvalidFlakeFile(name));
+    crate::progress::operation("Repository preflight", || {
+        let root = fs::canonicalize(flake).map_err(|source| PreflightError::Path {
+            path: flake.to_path_buf(),
+            source,
+        })?;
+        if has_git_overrides(require_upstream) {
+            return Err(PreflightError::Git(
+                "inherited Git environment overrides are unsupported".into(),
+            ));
         }
-        git_text(runner, &root, ["ls-files", "--error-unmatch", name])
-            .map_err(|_| PreflightError::InvalidFlakeFile(name))?;
-    }
+        verify_git_directory(runner, &root)?;
+        let git_root = git_path(runner, &root, ["rev-parse", "--show-toplevel"])?;
+        let canonical_git_root =
+            fs::canonicalize(git_root).map_err(|e| PreflightError::Git(e.to_string()))?;
+        if canonical_git_root != root {
+            return Err(PreflightError::NotRepositoryRoot(root));
+        }
 
-    let status = git_bytes(
-        runner,
-        &root,
-        [
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-        ],
-    )?;
-    if !status.is_empty() {
-        return Err(PreflightError::Dirty);
-    }
+        for (name, path) in [
+            ("flake.nix", root.join("flake.nix")),
+            ("flake.lock", root.join("flake.lock")),
+        ] {
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|_| PreflightError::InvalidFlakeFile(name))?;
+            if !metadata.file_type().is_file() {
+                return Err(PreflightError::InvalidFlakeFile(name));
+            }
+            git_text(runner, &root, ["ls-files", "--error-unmatch", name])
+                .map_err(|_| PreflightError::InvalidFlakeFile(name))?;
+        }
 
-    verify_source(runner, &root, false)?;
-    let branch = current_branch(runner, &root)?;
-    if require_branch && branch.is_none() {
-        return Err(PreflightError::DetachedHead);
-    }
-    let head = git_text(runner, &root, ["rev-parse", "HEAD"])?;
-    let upstream = if require_upstream {
-        let local = branch.as_deref().ok_or(PreflightError::DetachedHead)?;
-        Some(checked_upstream(runner, &root, local, &head, None)?)
-    } else {
-        None
-    };
-    Ok(GitState {
-        root,
-        head,
-        branch,
-        upstream,
+        let status = git_bytes(
+            runner,
+            &root,
+            [
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+        )?;
+        if !status.is_empty() {
+            return Err(PreflightError::Dirty);
+        }
+
+        verify_source(runner, &root, false)?;
+        let branch = current_branch(runner, &root)?;
+        if require_branch && branch.is_none() {
+            return Err(PreflightError::DetachedHead);
+        }
+        let head = git_text(runner, &root, ["rev-parse", "HEAD"])?;
+        let upstream = if require_upstream {
+            let local = branch.as_deref().ok_or(PreflightError::DetachedHead)?;
+            Some(checked_upstream(runner, &root, local, &head, None)?)
+        } else {
+            None
+        };
+        Ok(GitState {
+            root,
+            head,
+            branch,
+            upstream,
+        })
     })
 }
 
@@ -197,112 +201,119 @@ pub fn preflight_resume<R: CommandRunner>(
     flake: &Path,
     journal: &Journal,
 ) -> Result<GitState, PreflightError> {
-    let root = fs::canonicalize(flake).map_err(|source| PreflightError::Path {
-        path: flake.to_path_buf(),
-        source,
-    })?;
-    if root != journal.repository {
-        return Err(PreflightError::NotRepositoryRoot(root));
-    }
-    if has_git_overrides(!journal.flags.no_push) {
-        return Err(PreflightError::Git(
-            "inherited Git environment overrides are unsupported".into(),
-        ));
-    }
-    verify_git_directory(runner, &root)?;
-    let git_root = git_path(runner, &root, ["rev-parse", "--show-toplevel"])?;
-    let canonical_git_root =
-        fs::canonicalize(git_root).map_err(|e| PreflightError::Git(e.to_string()))?;
-    if canonical_git_root != root {
-        return Err(PreflightError::NotRepositoryRoot(root));
-    }
-    for name in ["flake.nix", "flake.lock"] {
-        let path = root.join(name);
-        let metadata =
-            fs::symlink_metadata(path).map_err(|_| PreflightError::InvalidFlakeFile(name))?;
-        if !metadata.file_type().is_file() {
-            return Err(PreflightError::InvalidFlakeFile(name));
+    crate::progress::operation("Recovery preflight", || {
+        let root = fs::canonicalize(flake).map_err(|source| PreflightError::Path {
+            path: flake.to_path_buf(),
+            source,
+        })?;
+        if root != journal.repository {
+            return Err(PreflightError::NotRepositoryRoot(root));
         }
-        git_text(runner, &root, ["ls-files", "--error-unmatch", name])
-            .map_err(|_| PreflightError::InvalidFlakeFile(name))?;
-    }
-    verify_source(runner, &root, true)?;
-    let head = git_text(runner, &root, ["rev-parse", "HEAD"])?;
-    let branch = current_branch(runner, &root)?;
-    if branch != journal.branch {
-        return Err(PreflightError::Git(
-            "current branch does not match the transaction journal".into(),
-        ));
-    }
-    let lock = fs::read(root.join("flake.lock"))
-        .map_err(|e| PreflightError::Git(format!("cannot read flake.lock: {e}")))?;
-    let lock_hash = hash(&lock);
-    let phase = if journal.phase == crate::transaction::Phase::RecoveryRequired {
-        journal.recovery_from.ok_or_else(|| {
-            PreflightError::Git("recovery journal has no interrupted phase".into())
-        })?
-    } else {
-        journal.phase
-    };
-    use crate::transaction::Phase;
-    let original_head_required = matches!(
-        phase,
-        Phase::Prepared
-            | Phase::LockInstallStarted
-            | Phase::LockInstalled
-            | Phase::BuildStarted
-            | Phase::Built
-            | Phase::Aborted
-            | Phase::RestoreStarted
-    );
-    let lock_is_original = lock_hash == journal.original_lock_hash;
-    let lock_is_candidate = lock_hash == journal.candidate_lock_hash;
-    let valid_lock_for_phase = match phase {
-        Phase::Prepared | Phase::BuildStarted | Phase::Built | Phase::Aborted => lock_is_original,
-        Phase::LockInstallStarted | Phase::RestoreStarted => lock_is_original || lock_is_candidate,
-        Phase::LockInstalled => lock_is_candidate,
-        _ => lock_is_candidate,
-    };
-    if !valid_lock_for_phase {
-        return Err(PreflightError::Git(
-            "live flake.lock does not match a safe state for the recorded transaction phase".into(),
-        ));
-    }
-    let status = git_bytes(
-        runner,
-        &root,
-        [
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-        ],
-    )?;
-    let is_original_head = head == journal.original_head;
-    let expected_status: &[u8] = if original_head_required {
-        if !is_original_head {
+        if has_git_overrides(!journal.flags.no_push) {
             return Err(PreflightError::Git(
-                "HEAD changed before the transaction reached its commit phase".into(),
+                "inherited Git environment overrides are unsupported".into(),
             ));
         }
-        if lock_is_original {
-            b""
-        } else {
-            b" M flake.lock\n"
+        verify_git_directory(runner, &root)?;
+        let git_root = git_path(runner, &root, ["rev-parse", "--show-toplevel"])?;
+        let canonical_git_root =
+            fs::canonicalize(git_root).map_err(|e| PreflightError::Git(e.to_string()))?;
+        if canonical_git_root != root {
+            return Err(PreflightError::NotRepositoryRoot(root));
         }
-    } else if is_original_head {
-        b" M flake.lock\n"
-    } else {
-        b""
-    };
-    if status != expected_status {
-        return Err(PreflightError::Dirty);
-    }
-    Ok(GitState {
-        root,
-        head,
-        branch,
-        upstream: journal.upstream.clone(),
+        for name in ["flake.nix", "flake.lock"] {
+            let path = root.join(name);
+            let metadata =
+                fs::symlink_metadata(path).map_err(|_| PreflightError::InvalidFlakeFile(name))?;
+            if !metadata.file_type().is_file() {
+                return Err(PreflightError::InvalidFlakeFile(name));
+            }
+            git_text(runner, &root, ["ls-files", "--error-unmatch", name])
+                .map_err(|_| PreflightError::InvalidFlakeFile(name))?;
+        }
+        verify_source(runner, &root, true)?;
+        let head = git_text(runner, &root, ["rev-parse", "HEAD"])?;
+        let branch = current_branch(runner, &root)?;
+        if branch != journal.branch {
+            return Err(PreflightError::Git(
+                "current branch does not match the transaction journal".into(),
+            ));
+        }
+        let lock = fs::read(root.join("flake.lock"))
+            .map_err(|e| PreflightError::Git(format!("cannot read flake.lock: {e}")))?;
+        let lock_hash = hash(&lock);
+        let phase = if journal.phase == crate::transaction::Phase::RecoveryRequired {
+            journal.recovery_from.ok_or_else(|| {
+                PreflightError::Git("recovery journal has no interrupted phase".into())
+            })?
+        } else {
+            journal.phase
+        };
+        use crate::transaction::Phase;
+        let original_head_required = matches!(
+            phase,
+            Phase::Prepared
+                | Phase::LockInstallStarted
+                | Phase::LockInstalled
+                | Phase::BuildStarted
+                | Phase::Built
+                | Phase::Aborted
+                | Phase::RestoreStarted
+        );
+        let lock_is_original = lock_hash == journal.original_lock_hash;
+        let lock_is_candidate = lock_hash == journal.candidate_lock_hash;
+        let valid_lock_for_phase = match phase {
+            Phase::Prepared | Phase::BuildStarted | Phase::Built | Phase::Aborted => {
+                lock_is_original
+            }
+            Phase::LockInstallStarted | Phase::RestoreStarted => {
+                lock_is_original || lock_is_candidate
+            }
+            Phase::LockInstalled => lock_is_candidate,
+            _ => lock_is_candidate,
+        };
+        if !valid_lock_for_phase {
+            return Err(PreflightError::Git(
+                "live flake.lock does not match a safe state for the recorded transaction phase"
+                    .into(),
+            ));
+        }
+        let status = git_bytes(
+            runner,
+            &root,
+            [
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+        )?;
+        let is_original_head = head == journal.original_head;
+        let expected_status: &[u8] = if original_head_required {
+            if !is_original_head {
+                return Err(PreflightError::Git(
+                    "HEAD changed before the transaction reached its commit phase".into(),
+                ));
+            }
+            if lock_is_original {
+                b""
+            } else {
+                b" M flake.lock\n"
+            }
+        } else if is_original_head {
+            b" M flake.lock\n"
+        } else {
+            b""
+        };
+        if status != expected_status {
+            return Err(PreflightError::Dirty);
+        }
+        Ok(GitState {
+            root,
+            head,
+            branch,
+            upstream: journal.upstream.clone(),
+        })
     })
 }
 

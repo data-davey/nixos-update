@@ -1,8 +1,17 @@
+// Preserve exit and transaction semantics if a consumer closes either stream.
+macro_rules! println {
+    ($($arg:tt)*) => { crate::progress::result_line(std::io::stdout().lock(), format_args!($($arg)*)) }
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => { crate::progress::result_line(std::io::stderr().lock(), format_args!($($arg)*)) }
+}
 mod cli;
 mod command;
 mod git;
+mod identity;
 mod lockfile;
 mod nix;
+mod progress;
 mod repository_lock;
 pub mod transaction;
 mod workflow;
@@ -17,7 +26,21 @@ fn main() {
         eprintln!("cannot initialize process supervision: {error}");
         std::process::exit(3);
     }
+    let mode = cli.mode();
+    progress::configure(if cli.quiet {
+        progress::Level::Quiet
+    } else if cli.verbose {
+        progress::Level::Verbose
+    } else {
+        progress::Level::Normal
+    });
+    let start = std::time::Instant::now();
     let code = run(cli);
+    eprintln!(
+        "{mode:?} {} ({})",
+        if code == 0 { "completed" } else { "failed" },
+        progress::elapsed(start.elapsed())
+    );
     std::process::exit(code);
 }
 
@@ -147,7 +170,9 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     };
-    let baseline = match git::safety_snapshot(&runner, &state.root) {
+    let baseline = match progress::operation("Snapshot starting revision and lock", || {
+        git::safety_snapshot(&runner, &state.root)
+    }) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             eprintln!("preflight failed: {error}");
@@ -158,7 +183,7 @@ fn run(cli: Cli) -> i32 {
         eprintln!("Git changed during preflight");
         return 9;
     }
-    if cli.mode() != cli::Mode::ListHosts {
+    if !cli.quiet && cli.mode() != cli::Mode::ListHosts {
         println!(
             "Preflight passed for {:?}: {} (HEAD {})",
             cli.mode(),
@@ -207,7 +232,7 @@ fn run(cli: Cli) -> i32 {
         Ok(candidate) => candidate,
         Err(error) => {
             eprintln!("input resolution failed: {error}");
-            return if matches!(error, nix::CandidateError::Selector(_)) {
+            return if matches!(error, nix::CandidateError::Selector) {
                 2
             } else {
                 4
@@ -226,8 +251,47 @@ fn run(cli: Cli) -> i32 {
     }
     if candidate.changes.is_empty() {
         println!("Inputs: no changes");
+        if cli.mode() == cli::Mode::Update && progress::visible() {
+            let paths = workflow::SystemPaths::default();
+            let system = workflow::read_system(&paths);
+            identity::current(
+                &system,
+                cli.hosts
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("local host (no build selected)"),
+                &baseline.head,
+                &paths.system_profile,
+            );
+        }
+        let skipped = match cli.mode() {
+            cli::Mode::Update if cli.no_commit => "Build and activation skipped",
+            cli::Mode::Update => {
+                if cli.pushes() {
+                    "Build, activation, commit and push skipped"
+                } else {
+                    "Build, activation and commit skipped"
+                }
+            }
+            cli::Mode::Publish => {
+                if cli.pushes() {
+                    "Candidate builds, commit, revision validation and push skipped"
+                } else {
+                    "Candidate builds, commit and revision validation skipped"
+                }
+            }
+            cli::Mode::BuildOnly => "Candidate builds skipped",
+            _ => "",
+        };
+        if !skipped.is_empty() {
+            progress::line(format_args!("{skipped}"));
+        }
         return 0;
     }
+    progress::line(format_args!(
+        "Candidate lock SHA-256: {}",
+        transaction::hash(candidate.lock())
+    ));
     if matches!(
         cli.mode(),
         cli::Mode::Update | cli::Mode::BuildOnly | cli::Mode::Publish
@@ -237,9 +301,11 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     }
-    println!("Input changes:");
-    for change in &candidate.changes {
-        println!("  {}", change.summary());
+    if progress::visible() || matches!(cli.mode(), cli::Mode::Check | cli::Mode::DryRun) {
+        println!("Input changes:");
+        for change in &candidate.changes {
+            println!("  {}", change.summary());
+        }
     }
     match cli.mode() {
         cli::Mode::Check => 0,
@@ -265,13 +331,20 @@ fn run(cli: Cli) -> i32 {
                     return 5;
                 }
             };
-            let hosts = match select_build_hosts(&cli, &runner, &available) {
+            let hosts = match progress::operation("Select candidate hosts", || {
+                select_build_hosts(&cli, &runner, &available)
+            }) {
                 Ok(hosts) => hosts,
                 Err(error) => {
                     eprintln!("configuration error: {error}");
                     return 2;
                 }
             };
+            progress::line(format_args!(
+                "Validating {} configurations: {}. Remote running systems and generations unknown.",
+                hosts.len(),
+                hosts.join(", ")
+            ));
             if cli.mode() == cli::Mode::BuildOnly {
                 return build_only(&hosts, &runner, &state, &baseline, &candidate);
             }
@@ -291,7 +364,9 @@ fn run(cli: Cli) -> i32 {
                     return 2;
                 }
             };
-            println!("Target configuration: {}#{host}", state.root.display());
+            if progress::visible() {
+                println!("Target configuration: {}#{host}", state.root.display());
+            }
             let directory = transaction_directory
                 .as_deref()
                 .expect("update has transaction state");
@@ -358,14 +433,26 @@ fn build_only<R: CommandRunner>(
     candidate: &nix::Candidate,
 ) -> i32 {
     for (index, host) in hosts.iter().enumerate() {
-        println!("Target configuration: {}#{host}", state.root.display());
+        if progress::visible() {
+            println!("Target configuration: {}#{host}", state.root.display());
+        }
         let root = candidate.build_root(index);
-        let result = nix::build_candidate(runner, candidate, host, &root).and_then(|closure| {
-            nix::verify_rooted_closure(runner, &closure, &root)?;
-            Ok(closure)
-        });
+        let result = progress::operation(
+            format!(
+                "[{}/{}] Build candidate system {host}",
+                index + 1,
+                hosts.len()
+            ),
+            || {
+                nix::build_candidate(runner, candidate, host, &root).and_then(|closure| {
+                    nix::verify_rooted_closure(runner, &closure, &root)?;
+                    identity::candidate(host, &closure);
+                    Ok(closure)
+                })
+            },
+        );
         match result {
-            Ok(closure) => println!("Build: {host} successful ({})", closure.display()),
+            Ok(closure) => println!("Build: {host} successful ({})", identity::closure(&closure)),
             Err(error) => {
                 eprintln!("Build failed for {host}: {error}");
                 if index > 0 {
@@ -410,7 +497,7 @@ fn select_build_hosts<R: CommandRunner>(
     };
     for host in &hosts {
         if !cli::valid_host_name(host) {
-            return Err(format!("unsupported host name {host:?}"));
+            return Err("unsupported host name in candidate".into());
         }
         if available.binary_search(host).is_err() {
             return Err(format!(
@@ -434,8 +521,8 @@ fn selected_host<R: CommandRunner>(cli: &Cli, runner: &R) -> Result<String, Stri
         return Err("hostname command failed".into());
     }
     let host = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if host.is_empty() {
-        return Err("hostname command returned an empty name".into());
+    if !cli::valid_host_name(&host) {
+        return Err("hostname command returned an unsupported name".into());
     }
     Ok(host)
 }

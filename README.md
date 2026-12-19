@@ -40,6 +40,66 @@ Publication does not activate the coordinator or deploy to remote hosts.
 Machines can consume the published revision using their existing deployment
 workflow.
 
+## Reading update progress
+
+The default display writes timed operation messages to stderr. Ordinary command
+results remain on stdout, including one configuration per line for
+`--list-hosts`. Terminals, CI logs and redirected files use plain lines without
+colour or cursor controls. Every 20 seconds during a supervised command, a
+waiting message identifies the operation and elapsed time. A waiting message
+can also mean Nix is evaluating, fetching substitutes or waiting for a builder.
+
+In the two-host VM publication fixture, the second configuration produced
+these lines during candidate and committed-revision validation (excerpt):
+
+```text
+[2/2] Candidate validation for vm.peer...
+[2/2] Candidate validation for vm.peer completed (11s)
+Validated vm.peer: h472b5bsb4fg9b7xjq0qkdq4w59bgng6-nixos-system-vm-27.05.19700101.dirty | NixOS 27.05.19700101.dirty | configured kernel 6.18.65
+[2/2] Clean revision validation for vm.peer...
+[2/2] Clean revision validation for vm.peer completed (10s)
+```
+
+A terminal check with delayed input resolution produced:
+
+```text
+Waiting for Resolve flake inputs — elapsed 20s
+```
+
+A resolution failure in the CLI fixture ended before the build:
+
+```text
+Resolve flake inputs failed (0s)
+input resolution failed: Nix could not resolve flake inputs (exit status 1): subprocess diagnostics withheld because they may contain credentials
+Check failed (0s)
+```
+
+For local activation, the canonical target of `/run/current-system` identifies
+the activated closure. Its store identity distinguishes configurations even
+when their version strings agree. The display also identifies the system
+profile and booted closure. A generation number requires a matching profile
+closure and an identifiable system generation link. The comparison uses the
+verified build output before installing the candidate lock.
+
+NixOS version comes from the closure's `nixos-version`. A single kernel module
+release directory identifies its configured kernel release. The running
+release comes from the kernel. After a verified activation, the updater
+compares the running release and, where identifiable, the canonical booted
+and configured kernel images. A reboot message concerns the kernel only.
+Missing or ambiguous metadata appears as unavailable. Runtime health,
+service health and the next boot require separate verification.
+
+Use `-v` or `--verbose` for full Nix store paths and durable journal phases.
+Use `-q` or `--quiet` for command results, errors, recovery instructions and
+the final timed outcome. Choose one output level per invocation. All levels
+use classified subprocess errors, including the GitHub rate-limit diagnostic.
+Raw build events, package diffs, authentication diagnostics and command
+environments are excluded. A full log pipe can drop progress messages. On inherited terminals that
+deny nonblocking access, the updater reports operation boundaries and omits
+waiting notices so it can keep draining subprocess output. Live package counts and percentage estimates are
+unavailable. Publication reports candidate and clean-revision validation on
+the coordinator. Running systems and generations on remote hosts are unknown.
+
 ## Why nixos-update?
 
 NixOS already provides [automatic system upgrades](https://wiki.nixos.org/wiki/Automatic_system_upgrades)

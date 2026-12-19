@@ -2,6 +2,55 @@
 
 Reviewed implementation and acceptance results at `24f1ac7`, the merge of multi-host discovery, build-only and publication into `main`. Findings 1, 2, 3, 5 and 6 are resolved. The current Git push contract supersedes finding 4. Finding 7 remains open for broader release qualification. [Multi-host design](multi-host-enhancement.md) · [Remaining release work](REMEDIATION_PLAN.md)
 
+## Operational visibility review and implementation plan
+
+The CLI dispatches read-only modes directly. Mutation and resume share
+workflow methods that verify repository, lock, activation and Git evidence.
+The lock exchange follows the durable build receipt. The journal itself must
+exist before the build starts. Publication builds twice because committing
+can change flake source identity. A build exit or switch exit alone is
+insufficient to announce verified success.
+
+The implementation plan followed those boundaries:
+
+1. Add line-oriented reporting around existing operations and preserve
+   host discovery stdout. Measure with `Instant`. Drive waiting notices
+   from the existing child monitor without adding a thread, changing the
+   foreground process group or intercepting stdin.
+2. Read metadata only after identifying an activated closure or verifying
+   the candidate output. Use the existing system snapshot to associate a
+   generation with the activated profile and compare full closure paths.
+3. Attach per-host and exact-revision progress to existing build loops.
+   Use journal receipts for recovery and publication results. Keep the
+   journal schema and every persistence boundary intact.
+4. Exercise modes and failures through the CLI fixtures, deterministic
+   timing checks, real Nix and the NixOS VM.
+
+Nix's structured diagnostics can include arbitrary strings. The bounded
+stderr capture currently supports failure classification, and does not supply
+a complete event stream. Forwarding those events would require a separate
+validated presentation schema. Native `nix store diff-closures` reports
+package-level changes, can produce arbitrary package names and needs another
+supervised command. The default and verbose comparisons use system identity,
+release and kernel metadata directly. A missing optional field cannot make a
+transaction fail. Waiting notices cover supervised subprocesses; synchronous
+filesystem work has operation boundaries but no independent heartbeat.
+
+### Visibility verification
+
+The regression suite passed on Rust 1.100.1 and Rust 1.85.0, with 74 unit
+tests and nine CLI tests on each. The two isolated real-Nix tests, formatting,
+Clippy with warnings denied, the native x86_64 package, the AArch64 cross-build
+and all-systems flake evaluation passed. The disposable x86_64 VM passed
+multi-host build, activation recovery and publication recovery. Its guest log
+contained the recovery phase, kernel artefact comparison and exact-revision
+host validation messages when using inherited stderr.
+
+A pseudo-terminal and a writable inherited pipe that denied reopening both
+delivered the 20-second waiting notice. Closing both result streams preserved
+the check outcome. This coordinator had no configured foreign builder, so the
+separate opt-in remote-builder test was outside the verified coverage.
+
 ## Separate-filesystem transaction review
 
 Journal publication (`staging-*` to `active`), manifest replacement and retirement

@@ -4,8 +4,17 @@ use clap::{ArgGroup, Parser};
 
 #[derive(Debug, Clone, Parser)]
 #[command(version, about = "Safely update a Git-managed NixOS flake")]
+#[command(
+    after_long_help = "By default, timed operations and 20-second waiting notices go to stderr as plain lines. Local updates compare activated and verified candidate closure identities and kernel releases before installation. After verification, kernel evidence determines the reboot message. Multi-host builds identify each selected configuration, and publication validates the exact Git commit. Remote runtime state and service health require separate verification. All output levels withhold raw command diagnostics."
+)]
 #[command(group(ArgGroup::new("mode").args(["check", "dry_run", "build_only", "list_hosts", "publish", "resume"]).multiple(false)))]
 pub struct Cli {
+    /// Show full closure paths and verified transaction phases on stderr
+    #[arg(short, long, conflicts_with = "quiet")]
+    pub verbose: bool,
+    /// Suppress progress while retaining mode results, errors and recovery instructions
+    #[arg(short, long)]
+    pub quiet: bool,
     /// Flake directory
     #[arg(long, default_value = "/etc/nixos")]
     pub flake: PathBuf,
@@ -88,7 +97,7 @@ impl Cli {
         }
         for input in &self.inputs {
             if input.is_empty() || input.starts_with('-') || input.split('/').any(str::is_empty) {
-                return Err(format!("invalid input name: {input:?}"));
+                return Err("invalid input name".into());
             }
         }
         if !self.hosts.is_empty()
@@ -108,7 +117,7 @@ impl Cli {
         }
         for host in &self.hosts {
             if !valid_host_name(host) {
-                return Err(format!("invalid host name: {host:?}"));
+                return Err("invalid host name".into());
             }
         }
         Ok(())

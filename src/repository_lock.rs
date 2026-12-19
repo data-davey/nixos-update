@@ -33,12 +33,16 @@ impl Drop for RepositoryLock {
 
 impl RepositoryLock {
     pub fn acquire(repo: &Path) -> Result<Self, LockError> {
-        let root = state_root(repo)?;
-        Self::acquire_file(root.join(format!("{}.lock", repo_key(repo))))
+        crate::progress::operation("Acquire repository lock", || {
+            let root = state_root(repo)?;
+            Self::acquire_file(root.join(format!("{}.lock", repo_key(repo))))
+        })
     }
 
     pub fn acquire_host(repo: &Path) -> Result<Self, LockError> {
-        Self::acquire_file(state_root(repo)?.join("host.lock"))
+        crate::progress::operation("Acquire host transaction lock", || {
+            Self::acquire_file(state_root(repo)?.join("host.lock"))
+        })
     }
 
     fn acquire_file(lock_path: PathBuf) -> Result<Self, LockError> {
