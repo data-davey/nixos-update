@@ -5,7 +5,7 @@ let
 in
 pkgs.rustPlatform.buildRustPackage {
   pname = "nixos-update";
-  version = "0.1.0";
+  version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
 
   inherit src doCheck;
 
