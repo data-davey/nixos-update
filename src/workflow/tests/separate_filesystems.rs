@@ -317,8 +317,14 @@ fn build_activation_commit_and_uncertain_push_failures() {
                 fs::read(state.root.join("flake.lock")).unwrap(),
                 candidate.lock()
             );
-            assert!(resume(&fake, &store, &state, &paths).is_err());
-            assert_eq!(store.load().unwrap(), journal);
+            let result = resume(&fake, &store, &state, &paths);
+            if expected == Phase::PushStarted {
+                result.unwrap();
+                assert!(!store.exists());
+            } else {
+                assert!(result.is_err());
+                assert_eq!(store.load().unwrap(), journal);
+            }
             assert_eq!(
                 fake.calls
                     .borrow()

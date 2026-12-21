@@ -71,7 +71,7 @@ With --no-commit, leave the updated lock deliberately uncommitted and report tha
 
 ### 4.4 Push
 
-With --push, let Git handle SSH, HTTPS or local transport and authentication from the checkout. Require one push destination on a non-mirror remote. Recheck the configured upstream, effective push URL digest and original tip before dispatch. Send only the verified commit ID to the full upstream branch ref without force, tag following or submodule pushes. Record Git’s successful exit as the push receipt. On rejection or uncertainty retain the local commit and journal for reconciliation. For a local update, the system has already switched.
+With --push, let Git handle SSH, HTTPS or local transport and authentication from the checkout. Require one push destination on a non-mirror remote. Recheck the configured upstream, effective push URL digest and original tip before dispatch. Send only the verified commit ID to the full upstream branch ref without force, tag following or submodule pushes. Record a delivery receipt on Git’s successful exit or observation of the verified transaction commit at the bound upstream ref. On rejection or uncertainty retain the local commit and journal for reconciliation. For a local update, the system has already switched.
 
 ### 4.5 Publish
 
@@ -83,7 +83,7 @@ Use durable intent and observed outcome for each side effect. The local activati
 
 Record the operation before dispatching a build. For publish, proceed from LockInstalled directly to CommitStarted. Committed permits first clean revision validation. RevisionValidationStarted records its intent, and RevisionValidated permits local completion or the first requested push. A failed or interrupted validation requires inspection. Local activation retains its switch phases and can proceed from Committed to its first requested push. Abort, reconciliation and diagnostics follow the recorded operation.
 
-Resume only when durable evidence and fresh observations justify the next transition. Preserve original, candidate and displaced lock data and root the closures until known completion or manual reconciliation. A missing activation receipt or uncertain hook execution requires a manual stop. PushStarted without a durable Pushed receipt requires manual reconciliation, including when the server may have accepted the commit. Pushed permits local completion. Never force-push or create a duplicate commit on resume.
+Resume only when durable evidence and fresh observations justify the next transition. Preserve original, candidate and displaced lock data and root the closures until known completion or manual reconciliation. A missing activation receipt or uncertain hook execution requires a manual stop. For a pending push, including PushStarted without a receipt, query the bound upstream after verifying the transaction. Push from the starting commit, or record delivery if the tip equals the verified transaction commit. A missing or unexpected tip or unavailable remote preserves the journal for subsequent recovery. An explicit process-supervision failure still requires inspection. Pushed permits local completion. Never force-push or create a duplicate commit on resume.
 
 Sync the directories that make the state path reachable, then publish a complete journal before live effects. Retire a complete terminal journal by moving it out of the active slot. Validate phase, operation and required receipts before either continuation or retirement. Interpret supported older journals as local activation only. Incomplete legacy or corrupt active state blocks fresh mutation. Supervise the direct child and Linux-adopted descendants. Bound waits after cancellation or direct-child exit, and preserve the active intent if process ownership is uncertain.
 
@@ -117,7 +117,7 @@ Integration tests: temporary Git repositories with local bare remotes; fake Nix/
 12. --no-commit, --no-push and --push: exact documented side effects and conflicts.
 13. Paths with spaces, option-like malicious inputs, non-default host/branch/remote, hook/signing failures.
 14. Discovery uses the committed inventory. A changed candidate uses one physical lock for all selected builds. Reject invalid selections before the first build and preserve the live checkout on partial failure.
-15. Publish recovery follows the journaled operation. Verify the exact clean commit for all selected hosts before completing locally or pushing. A failed validation retains the commit for inspection. An uncertain dispatched push requires manual reconciliation.
+15. Publish recovery follows the journaled operation. Verify the exact clean commit for all selected hosts before completing locally or pushing. A failed validation retains the commit for inspection. A lost push acknowledgement permits completion after observing the verified commit upstream.
 16. The configured-builder test realises a foreign NixOS target and checks its registered, rooted closure and ELF architecture on the coordinator.
 
 The opt-in x86_64 VM exercises actual NixOS activation, publication and interruption recovery. The foreign-builder check runs separately. [Integration test guide](tests/vm/README.md)
