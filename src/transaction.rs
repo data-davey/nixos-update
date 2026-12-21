@@ -128,6 +128,8 @@ pub struct Journal {
     pub switch_exit: Option<i32>,
     pub failed_system: Option<SystemSnapshot>,
     pub failure_summary: Option<String>,
+    #[serde(default)]
+    pub push_children_unverified: bool,
     pub original_index: Option<String>,
     pub repository_id: Option<FileIdentity>,
     pub original_lock_id: Option<FileIdentity>,
@@ -142,6 +144,16 @@ pub struct Journal {
 }
 
 impl Journal {
+    pub fn push_quiescence_unknown(&self) -> bool {
+        // Before the structured flag, the supervisor error was saved only in
+        // the failure summary. Preserve the manual stop for those journals.
+        self.push_children_unverified
+            || self.failure_summary.as_deref().is_some_and(|reason| {
+                reason
+                    .starts_with("push failed: push outcome uncertain (command outcome uncertain:")
+            })
+    }
+
     pub fn checkout_staging(&self) -> bool {
         self.schema_version == 5
     }
@@ -261,6 +273,7 @@ impl JournalStore {
             switch_exit: None,
             failed_system: None,
             failure_summary: None,
+            push_children_unverified: false,
             original_index: start.original_index,
             repository_id: start.repository_id,
             original_lock_id: start.original_lock_id,

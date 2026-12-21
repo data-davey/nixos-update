@@ -183,7 +183,11 @@ pub fn preflight<R: CommandRunner>(
         let head = git_text(runner, &root, ["rev-parse", "HEAD"])?;
         let upstream = if require_upstream {
             let local = branch.as_deref().ok_or(PreflightError::DetachedHead)?;
-            Some(checked_upstream(runner, &root, local, &head, None)?)
+            let (upstream, tip) = observe_upstream(runner, &root, local, None)?;
+            if tip.as_deref() != Some(&head) {
+                return Err(PreflightError::UpstreamMismatch);
+            }
+            Some(upstream)
         } else {
             None
         };
@@ -355,10 +359,7 @@ fn optional_git_bytes<R: CommandRunner, const N: usize>(
     } else if out.code == Some(1) {
         Ok(None)
     } else {
-        Err(PreflightError::Git(format!(
-            "git {} returned {:?}",
-            args[0], out.code
-        )))
+        Err(PreflightError::Git(git_failure(args[0], &out)))
     }
 }
 
@@ -394,10 +395,37 @@ fn git_bytes<R: CommandRunner, const N: usize>(
     if out.code == Some(0) {
         Ok(out.stdout)
     } else {
-        Err(PreflightError::Git(crate::command::redacted_diagnostics(
-            &out.stderr,
-        )))
+        Err(PreflightError::Git(git_failure(args[0], &out)))
     }
+}
+
+pub fn git_failure(command: &str, output: &crate::command::CommandOutput) -> String {
+    // Transport helpers and remote hooks can print arbitrary secrets. Quote only
+    // known diagnostic fragments, never their surrounding URLs, headers or text.
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    let reason = [
+        "could not resolve host",
+        "could not resolve hostname",
+        "connection refused",
+        "connection timed out",
+        "connection reset by peer",
+        "permission denied",
+        "authentication failed",
+        "could not read username",
+        "host key verification failed",
+        "certificate verification failed",
+        "repository not found",
+        "does not appear to be a git repository",
+        "could not read from remote repository",
+    ]
+    .into_iter()
+    .find(|message| stderr.contains(message))
+    .map(str::to_owned)
+    .unwrap_or_else(|| crate::command::redacted_diagnostics(&output.stderr));
+    format!(
+        "git {command} failed with {}: {reason}",
+        output.termination()
+    )
 }
 
 fn git_path<R: CommandRunner, const N: usize>(
@@ -426,13 +454,12 @@ pub struct Upstream {
     pub push_url_hash: String,
 }
 
-pub fn checked_upstream<R: CommandRunner>(
+pub fn observe_upstream<R: CommandRunner>(
     runner: &R,
     root: &Path,
     branch_name: &str,
-    original_head: &str,
     recorded: Option<&Upstream>,
-) -> Result<Upstream, PreflightError> {
+) -> Result<(Upstream, Option<String>), PreflightError> {
     let remote = upstream_config_value(runner, root, &format!("branch.{branch_name}.remote"))?;
     let merge = upstream_config_value(runner, root, &format!("branch.{branch_name}.merge"))?;
     let branch_name = merge
@@ -458,10 +485,8 @@ pub fn checked_upstream<R: CommandRunner>(
             "configured upstream or push URL changed".into(),
         ));
     }
-    if remote_tip(runner, root, &endpoint, branch_name)?.as_deref() != Some(original_head) {
-        return Err(PreflightError::UpstreamMismatch);
-    }
-    Ok(upstream)
+    let tip = remote_tip(runner, root, &endpoint, branch_name)?;
+    Ok((upstream, tip))
 }
 
 fn push_endpoint<R: CommandRunner>(
@@ -509,10 +534,7 @@ pub fn remote_tip<R: CommandRunner>(
         )
         .map_err(|err| PreflightError::Git(err.to_string()))?;
     if output.code != Some(0) {
-        return Err(PreflightError::Git(format!(
-            "git ls-remote returned {:?}",
-            output.code
-        )));
+        return Err(PreflightError::Git(git_failure("ls-remote", &output)));
     }
     let result = String::from_utf8_lossy(&output.stdout);
     let result = result.trim();
@@ -702,6 +724,22 @@ mod tests {
     use super::*;
     use crate::command::{CommandOutput, CommandSpec, SystemRunner};
     use std::{cell::RefCell, collections::VecDeque};
+
+    #[test]
+    fn transport_diagnostics_only_include_known_stderr_fragments() {
+        let mut output = CommandOutput {
+            code: Some(128),
+            signal: None,
+            stdout: vec![],
+            stderr: b"Authorization: Bearer secret\nfatal: Authentication failed for 'https://user:password@example.test/?token=private'".to_vec(),
+        };
+        assert_eq!(
+            git_failure("ls-remote", &output),
+            "git ls-remote failed with exit status 128: authentication failed"
+        );
+        output.stderr = b"remote hook: secret".to_vec();
+        assert!(!git_failure("push", &output).contains("secret"));
+    }
 
     #[test]
     fn preflight_rejects_dirty_tree_before_branch_checks() {

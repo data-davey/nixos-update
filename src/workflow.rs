@@ -16,7 +16,7 @@ use staging::{CheckoutStage, ExchangePaths};
 
 use crate::{
     cli::Cli,
-    command::{CommandRunner, CommandSpec, describe_outcome},
+    command::{CommandRunner, CommandSpec, UncertainCommand, describe_outcome},
     git::{self, GitState, RevalidationError, SafetySnapshot},
     nix::{self, BuildError, Candidate},
     transaction::{
@@ -406,7 +406,12 @@ pub fn resume<R: CommandRunner>(
         Phase::ActivationStarted => return Err(tx.manual("switch outcome is unverified; inspect NixOS generations and services before choosing a manual recovery")),
         Phase::CommitStarted => return Err(tx.manual("commit or hook outcome is unverified; inspect immutable commits, the index and live edits")),
         Phase::RestoreStarted => return Err(tx.manual("lock restoration was interrupted; preserve and compare the live lock and both retained names")),
-        Phase::PushStarted => return Err(tx.manual(tx.journal.failure_summary.as_deref().unwrap_or("push outcome uncertain; inspect the remote branch and reconcile manually"))),
+        Phase::PushStarted => {
+            if tx.journal.push_quiescence_unknown() {
+                return Err(tx.manual("push child ownership is unknown; inspect processes and reconcile manually"));
+            }
+            return tx.finish_committed();
+        }
         Phase::BuildStarted => return Err(tx.manual("interrupted build child ownership is unknown; verify quiescence and archive manually")),
         Phase::RevisionValidationStarted => return Err(tx.manual(tx.journal.failure_summary.as_deref().unwrap_or("clean revision validation was interrupted; inspect the retained commit and build roots"))),
         Phase::RecoveryRequired => return Err(tx.manual("no interrupted phase is recorded")),
@@ -751,8 +756,10 @@ impl<R: CommandRunner> Transaction<'_, R> {
             self.verify_candidate_builds()?;
             self.check_original(false)?;
             self.check_system(false)?;
-            if !self.journal.flags.no_push {
-                self.checked_upstream()?;
+            if !self.journal.flags.no_push
+                && self.observe_upstream()?.1.as_deref() != Some(&self.journal.original_head)
+            {
+                return Err(self.manual(&git::PreflightError::UpstreamMismatch.to_string()));
             }
             let paths = ExchangePaths::for_journal(self.store, &self.journal, self.lock_inspector)?;
             let exchange = match &self.journal.exchange {
@@ -883,8 +890,11 @@ impl<R: CommandRunner> Transaction<'_, R> {
             let outcome = self.runner.run_interactive(&spec);
             if !outcome.as_ref().is_ok_and(|out| out.code == Some(0)) {
                 return Err(self.fail(WorkflowError::Commit(format!(
-                    "git commit outcome {}; {}",
-                    describe_outcome(&outcome),
+                    "{}; {}",
+                    outcome
+                        .as_ref()
+                        .map(|out| git::git_failure("commit", out))
+                        .unwrap_or_else(|err| err.to_string()),
                     self.manual("inspect commit and hook effects before retrying manually")
                 ))));
             }
@@ -1020,50 +1030,23 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 "Activated and committed locally as {commit}; not pushed."
             ));
         }
-        if matches!(
-            self.journal.phase,
-            Phase::Committed | Phase::RevisionValidated
-        ) {
-            let git::Upstream { remote, branch, .. } = self.checked_upstream()?;
-            let push = CommandSpec::new("git")
-                .args([
-                    "push",
-                    "--porcelain",
-                    "--no-force",
-                    "--no-follow-tags",
-                    "--recurse-submodules=no",
-                    "--",
-                    &remote,
-                ])
-                .args([format!("{commit}:refs/heads/{branch}")])
-                .cwd(&self.state.root);
-            self.transition(Phase::PushStarted)?;
-            let stage = crate::progress::begin("Push verified commit to upstream");
-            let result = self.runner.run_interactive(&push);
-            if !result.as_ref().is_ok_and(|out| out.code == Some(0)) {
-                let outcome = if result.as_ref().is_ok_and(|out| {
-                    out.code == Some(1)
-                        && String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                            line.strip_prefix("!\t")
-                                .and_then(|status| status.split_once('\t'))
-                                .is_some_and(|(_, summary)| {
-                                    summary.starts_with("[rejected]")
-                                        || summary.starts_with("[remote rejected]")
-                                })
-                        })
-                }) {
-                    "Git rejected the push"
-                } else {
-                    "push outcome uncertain"
-                };
-                return Err(self.fail(WorkflowError::Push(format!(
-                    "{outcome} ({}). Local commit {commit} retained. Inspect {remote} refs/heads/{branch} and reconcile manually.",
-                    describe_outcome(&result)
-                ))));
+        if self.journal.phase != Phase::Pushed {
+            let (upstream, tip) = self.observe_upstream()?;
+            let delivered = tip.as_deref() == Some(&commit);
+            if !delivered && tip.as_deref() != Some(&self.journal.original_head) {
+                return Err(self.manual("upstream branch is missing or points to neither the starting commit nor the transaction commit"));
+            }
+            if self.journal.phase == Phase::RecoveryRequired {
+                self.store.resume_phase(&mut self.journal)?;
+            }
+            if self.journal.phase != Phase::PushStarted {
+                self.transition(Phase::PushStarted)?;
+            }
+            if !delivered {
+                self.push_commit(&commit, &upstream)?;
             }
             self.journal.push_receipt = Some(commit.clone());
             self.transition(Phase::Pushed)?;
-            stage.done();
             self.check_commit(&commit)?;
         }
         if publish {
@@ -1076,7 +1059,58 @@ impl<R: CommandRunner> Transaction<'_, R> {
         ))
     }
 
-    fn checked_upstream(&self) -> Result<git::Upstream, WorkflowError> {
+    fn push_commit(&mut self, commit: &str, upstream: &git::Upstream) -> Result<(), WorkflowError> {
+        let git::Upstream { remote, branch, .. } = upstream;
+        let push = CommandSpec::new("git")
+            .args([
+                "push",
+                "--porcelain",
+                "--no-force",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--",
+                remote,
+            ])
+            .args([format!("{commit}:refs/heads/{branch}")])
+            .cwd(&self.state.root);
+        let stage = crate::progress::begin("Push verified commit to upstream");
+        let result = self.runner.run_interactive(&push);
+        if !result.as_ref().is_ok_and(|out| out.code == Some(0)) {
+            let outcome = if result.as_ref().is_ok_and(|out| {
+                out.code == Some(1)
+                    && String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                        line.strip_prefix("!\t")
+                            .and_then(|status| status.split_once('\t'))
+                            .is_some_and(|(_, summary)| {
+                                summary.starts_with("[rejected]")
+                                    || summary.starts_with("[remote rejected]")
+                            })
+                    })
+            }) {
+                "Git rejected the push"
+            } else {
+                "push outcome uncertain"
+            };
+            self.journal.push_children_unverified =
+                result.as_ref().is_err_and(UncertainCommand::from_error);
+            let detail = result
+                .as_ref()
+                .map(|out| git::git_failure("push", out))
+                .unwrap_or_else(|err| err.to_string());
+            let recovery = if self.journal.push_children_unverified {
+                "Inspect processes and reconcile manually."
+            } else {
+                "Use --resume to verify the upstream."
+            };
+            return Err(self.fail(WorkflowError::Push(format!(
+                "{outcome} ({detail}). Local commit {commit} retained. {recovery}"
+            ))));
+        }
+        stage.done();
+        Ok(())
+    }
+
+    fn observe_upstream(&self) -> Result<(git::Upstream, Option<String>), WorkflowError> {
         let upstream = self
             .journal
             .upstream
@@ -1087,14 +1121,8 @@ impl<R: CommandRunner> Transaction<'_, R> {
             .branch
             .as_deref()
             .ok_or_else(|| self.manual("missing local branch"))?;
-        git::checked_upstream(
-            self.runner,
-            &self.state.root,
-            local,
-            &self.journal.original_head,
-            Some(upstream),
-        )
-        .map_err(|error| self.manual(&format!("upstream check failed: {error}")))
+        git::observe_upstream(self.runner, &self.state.root, local, Some(upstream))
+            .map_err(|error| self.manual(&format!("upstream check failed: {error}")))
     }
 
     fn complete(&mut self, message: String) -> Result<String, WorkflowError> {
@@ -1135,11 +1163,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         if result.code == Some(0) {
             Ok(result.stdout)
         } else {
-            Err(self.manual(&format!(
-                "git {} failed with {}",
-                args[0],
-                result.termination()
-            )))
+            Err(self.manual(&git::git_failure(args[0], &result)))
         }
     }
 
@@ -1947,21 +1971,12 @@ mod tests {
                 assert_eq!(error.exit_code(), 8, "{error}");
                 assert!(error.to_string().contains("Git rejected the push"));
                 assert_eq!(retained.recovery_from, Some(Phase::PushStarted));
-                fs::remove_file(receive_hook).unwrap();
-                let resume_state =
-                    git::preflight_resume(&SystemRunner, &state.root, &retained).unwrap();
-                assert_eq!(
-                    resume(&fake, &store, &resume_state, &paths)
-                        .unwrap_err()
-                        .exit_code(),
-                    9
-                );
             } else {
                 assert_eq!(error.exit_code(), 9, "{error}");
                 assert!(
                     error
                         .to_string()
-                        .contains("upstream branch does not point to the starting commit")
+                        .contains("neither the starting commit nor the transaction commit")
                 );
                 assert_eq!(retained, validated);
             }
@@ -2096,7 +2111,7 @@ mod tests {
             let resumed = resume(&fake, &store, &resume_state, &paths);
             if matches!(
                 failed,
-                Some(Phase::RevisionValidationStarted | Phase::Completed)
+                Some(Phase::RevisionValidationStarted | Phase::Pushed | Phase::Completed)
             ) {
                 assert!(resumed.unwrap().contains("pushed to"));
                 assert!(!store.exists());
@@ -2981,7 +2996,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_push_preserves_activation_and_commit_without_replay() {
+    fn rejected_push_retries_from_start_without_repeating_activation_or_commit() {
         let (
             repo,
             state_dir,
@@ -3054,12 +3069,12 @@ mod tests {
         );
         fs::remove_file(receive_hook).unwrap();
         let resumed_state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
-        assert!(resume(&fake, &store, &resumed_state, &paths).is_err());
+        resume(&fake, &store, &resumed_state, &paths).unwrap();
         assert_eq!(
             git::remote_tip(&SystemRunner, repo.path(), bare.to_str().unwrap(), "main")
                 .unwrap()
                 .as_deref(),
-            Some(state.head.as_str())
+            Some(commit.as_str())
         );
         let current_head =
             git::git_text(&SystemRunner, repo.path(), ["rev-parse", "HEAD"]).unwrap();
@@ -3080,7 +3095,7 @@ mod tests {
             .count();
         assert_eq!(nix_builds, 1);
         assert_eq!(commits, 1);
-        assert!(store.exists());
+        assert!(!store.exists());
     }
     #[test]
     fn changed_generation_before_switch_leaves_host_and_git_untouched() {
@@ -3344,6 +3359,74 @@ mod tests {
     }
 
     #[test]
+    fn resume_after_manual_push_and_remote_outage() {
+        let (repo, state_dir, _system, _, initial, baseline, candidate, fake, paths, _, _, _) =
+            setup(false);
+        let receiver = tempfile::tempdir().unwrap();
+        let remote = receiver.path().join("private-endpoint");
+        fs::create_dir(&remote).unwrap();
+        let state = configure_publish_upstream(&initial, &remote);
+        let cli = Cli::try_parse_from(["nixos-update", "--host", "host", "--push"]).unwrap();
+        let store = JournalStore::new(state_dir.path().join("active"));
+        crate::transaction::fail_next_write_of(Phase::PushStarted);
+        run_update(
+            &fake,
+            &cli,
+            &state,
+            &baseline,
+            &candidate,
+            "host",
+            &paths,
+            store.directory(),
+        )
+        .unwrap_err();
+        let journal = store.load().unwrap();
+        assert_eq!(journal.phase, Phase::Committed);
+        let commit = journal.commit.as_deref().unwrap();
+        git::git_text(
+            &SystemRunner,
+            repo.path(),
+            ["push", "origin", &format!("{commit}:refs/heads/main")],
+        )
+        .unwrap();
+
+        let offline = receiver.path().join("offline");
+        fs::rename(&remote, &offline).unwrap();
+        fake.calls.borrow_mut().clear();
+        let state = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
+        let error = resume(&fake, &store, &state, &paths)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("git ls-remote failed with exit status 128"),
+            "{error}"
+        );
+        assert!(
+            error.contains("does not appear to be a git repository"),
+            "{error}"
+        );
+        assert!(!error.contains("private-endpoint"), "{error}");
+        assert_eq!(store.load().unwrap(), journal);
+        fs::rename(offline, remote).unwrap();
+        resume(&fake, &store, &state, &paths).unwrap();
+        assert!(!store.exists());
+        let retired = JournalStore::new(
+            state_dir
+                .path()
+                .join(format!("retired-{}", journal.transaction_id)),
+        )
+        .load()
+        .unwrap();
+        assert_eq!(retired.phase, Phase::Completed);
+        assert_eq!(retired.push_receipt, journal.commit);
+        assert!(
+            !fake.calls.borrow().iter().any(|call| call.program == "sudo"
+                || (call.program == "nix" && call.args[0] == "build")
+                || (call.program == "git" && (call.args[0] == "push" || call.args[0] == "commit")))
+        );
+    }
+
+    #[test]
     fn lost_push_result_after_delivery_is_uncertain_and_never_replayed() {
         for descendants in [false, true] {
             let (repo, state_dir, _system, _, _, _, candidate, fake, paths, _, _, _) = setup(false);
@@ -3392,12 +3475,19 @@ mod tests {
             .unwrap();
             assert_eq!(delivered, journal.commit);
             let resumed = git::preflight_resume(&SystemRunner, repo.path(), &journal).unwrap();
-            assert!(
-                resume(&fake, &store, &resumed, &paths)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("reconcile manually")
-            );
+            let result = resume(&fake, &store, &resumed, &paths);
+            if descendants {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("child ownership is unknown")
+                );
+                assert_eq!(store.load().unwrap(), journal);
+            } else {
+                result.unwrap();
+                assert!(!store.exists());
+            }
             assert_eq!(
                 fake.calls
                     .borrow()
@@ -3406,7 +3496,6 @@ mod tests {
                     .count(),
                 1
             );
-            assert!(store.exists());
         }
     }
 
@@ -3549,7 +3638,7 @@ mod tests {
             (Phase::CommitStarted, Phase::Activated, [1, 0, 0], true),
             (Phase::Committed, Phase::CommitStarted, [1, 1, 0], false),
             (Phase::PushStarted, Phase::Committed, [1, 1, 0], true),
-            (Phase::Pushed, Phase::PushStarted, [1, 1, 1], false),
+            (Phase::Pushed, Phase::PushStarted, [1, 1, 1], true),
             (Phase::Completed, Phase::Pushed, [1, 1, 1], true),
         ] {
             let (repo, state_dir, _system, _, _, _, candidate, fake, paths, old, new, original) =

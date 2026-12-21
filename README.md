@@ -443,7 +443,8 @@ to the built closure. Service health and booting a new generation are
 outside that check. After activation, the updater verifies the commit's
 parent, changed path, and lock contents. With `--push`, it uses a non-forced
 push of that commit ID to the full branch ref. The updater checks the upstream
-tip before dispatch and records success when Git acknowledges the push. Other
+tip before dispatch and records delivery when Git acknowledges the push or the
+verified transaction commit is already the upstream tip. Other
 writers can change the branch between the check and the push or after it.
 
 Use one updater account and state directory, and pause other writers
@@ -479,10 +480,21 @@ commit, build roots and journal for inspection. A durable
 `RevisionValidated` record lets a requested push proceed after revalidation.
 Local activation can proceed from its verified commit.
 
-A durable `Pushed` receipt lets resume finish locally. `PushStarted`
-without that receipt requires manual reconciliation. A lost connection
-can hide a successful remote update. Rejection and uncertainty preserve
-the local commit and journal.
+A durable `Pushed` receipt lets resume finish locally. For a pending push,
+including `PushStarted` after a lost acknowledgement, `--resume` verifies
+the local transaction evidence and queries the recorded branch at the bound
+push destination.
+
+| Upstream observation | Recovery action |
+| --- | --- |
+| Starting commit | Push the verified transaction commit using the normal non-forced push. |
+| Recorded transaction commit | Record delivery and retire the journal. A manual push of that exact commit also qualifies. Recovery skips build, activation, commit and push. |
+| Different commit or missing branch | Preserve the journal and resolve the discrepancy with the remote owner. |
+| Remote unavailable | Preserve the journal. Restore connectivity or credentials and run `--resume` again. |
+
+If the updater reported that push subprocesses may still be running, manual
+inspection is required. Git transport errors include recognized reasons
+from stderr while withholding URLs and arbitrary helper or hook output.
 
 Journal schemas 4 and 5 record the operation and, when applicable, the
 frozen host selection, rooted candidate and clean revision outputs,
@@ -522,7 +534,7 @@ terminal records without a durable push receipt require manual recovery.
    compare its host inventory with the journaled selection. For a pending
    push, independently verify the destination, full branch
    ref, and its tip. If the verified transaction commit is already the
-   tip, record the result. If the tip is still the expected base, push
+   tip, run `--resume` to record delivery when the journal has a verified commit. If the tip is still the expected base, push
    the verified commit to that ref without force and check the tip again.
    Resolve a missing or moved branch with the remote owner.
 5. Once the system, checkout, and any push are reconciled, record the
