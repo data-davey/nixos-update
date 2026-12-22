@@ -130,12 +130,36 @@ pub fn preflight<R: CommandRunner>(
     require_branch: bool,
     require_upstream: bool,
 ) -> Result<GitState, PreflightError> {
+    preflight_clean(
+        runner,
+        flake,
+        require_branch,
+        require_upstream,
+        require_upstream,
+    )
+}
+
+pub fn preflight_retire<R: CommandRunner>(
+    runner: &R,
+    flake: &Path,
+    push_enabled: bool,
+) -> Result<GitState, PreflightError> {
+    preflight_clean(runner, flake, true, false, push_enabled)
+}
+
+fn preflight_clean<R: CommandRunner>(
+    runner: &R,
+    flake: &Path,
+    require_branch: bool,
+    require_upstream: bool,
+    allow_transport_env: bool,
+) -> Result<GitState, PreflightError> {
     crate::progress::operation("Repository preflight", || {
         let root = fs::canonicalize(flake).map_err(|source| PreflightError::Path {
             path: flake.to_path_buf(),
             source,
         })?;
-        if has_git_overrides(require_upstream) {
+        if has_git_overrides(allow_transport_env) {
             return Err(PreflightError::Git(
                 "inherited Git environment overrides are unsupported".into(),
             ));

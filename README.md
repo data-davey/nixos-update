@@ -192,6 +192,7 @@ of these guarantees.
 | Update, activate and commit locally | `nixos-update` |
 | Update just one input | `nixos-update --input nixpkgs` |
 | Activate but leave the lock uncommitted | `nixos-update --no-commit` |
+| Archive an update you already reconciled | `nixos-update --retire` |
 | Resume a recoverable interrupted update | `nixos-update --resume` |
 
 By default, the tool uses `/etc/nixos` and the local hostname and commits
@@ -332,15 +333,16 @@ During local activation, `--host` selects the flake output for the executing mac
 | `--no-commit` | Activate and leave the updated lock uncommitted. Also skips push. |
 | `--push` | Push the verified update or publication commit to the configured upstream using Git. |
 | `--no-push` | Keep the commit local (the default). |
+| `--retire` | Inspect and archive a manually reconciled or superseded update after confirmation. |
 | `--resume` | Continue a recoverable transaction using its recorded operation, hosts and options. Use its original checkout and state directory. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the installed version. |
 
 Choose at most one of `--check`, `--dry-run`, `--list-hosts`, `--build-only`,
-`--publish`, and `--resume`. Use `--no-commit` only with local activation.
+`--publish`, `--resume`, and `--retire`. Use `--no-commit` only with local activation.
 `--push` conflicts with `--no-commit` and `--no-push`.
-`--host` is unavailable with `--check`, `--list-hosts`, and `--resume`.
-`--input` is unavailable with `--list-hosts` and `--resume`. A valid run with no input changes exits
+`--host` is unavailable with `--check`, `--list-hosts`, `--resume`, and `--retire`.
+`--input` is unavailable with `--list-hosts`, `--resume`, and `--retire`. A valid run with no input changes exits
 successfully without building, activating, committing, or pushing. A
 successful `--check` also exits zero when changes are available. Preview
 and check can fetch input metadata and write to Nix caches.
@@ -491,6 +493,33 @@ push destination.
 | Recorded transaction commit | Record delivery and retire the journal. A manual push of that exact commit also qualifies. Recovery skips build, activation, commit and push. |
 | Different commit or missing branch | Preserve the journal and resolve the discrepancy with the remote owner. |
 | Remote unavailable | Preserve the journal. Restore connectivity or credentials and run `--resume` again. |
+
+#### Archive a manually reconciled update
+
+If you already delivered the commit and checked the resulting system, run
+`nixos-update --retire` from the same account, using `--flake PATH` for a
+non-default checkout. This also works after a later update has changed the
+live lock, system generation, local HEAD or upstream tip.
+
+Retirement requires a clean recorded branch, intact transaction evidence
+and a verified commit in local history. If a push was requested, the
+recorded destination must be reachable. Both tips must contain the
+verified transaction commit and lie on the same line of history. The
+observed commits must be available locally. For local activation, both
+system links must resolve to the same closure. Publication requires its
+recorded clean revision validation. Divergent history, unavailable evidence
+and uncertain child processes leave the transaction pending.
+
+Review the commit, tips, lock and system summary. Git history establishes
+delivery only. Check the running system and affected services yourself.
+Type `RETIRE` to acknowledge reconciliation and archive the evidence.
+Any other answer cancels. The archive records your acknowledgement and
+the observed state separately from activation and push receipts. Retirement
+only inspects the live checkout, system and destination. A subsequent
+update can start once archival releases the pending slot. If interrupted,
+rerun `--retire` to finish. A durable acknowledgement survives a retry.
+
+#### Last-resort manual recovery
 
 If the updater reported that push subprocesses may still be running, manual
 inspection is required. Git transport errors include recognized reasons

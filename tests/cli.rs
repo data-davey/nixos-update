@@ -937,11 +937,11 @@ fn updater_for_two_checkout_paths_contends_for_the_same_host_lock() {
         .open(state_root.join("host.lock"))
         .unwrap();
     lock.try_lock_exclusive().unwrap();
-    for checkout in ["first", "second"] {
+    for (checkout, mode) in [("first", "--no-commit"), ("second", "--retire")] {
         let checkout = fixture.path().join(checkout);
         fs::create_dir(&checkout).unwrap();
         let result = updater()
-            .args(["--no-commit", "--flake"])
+            .args([mode, "--flake"])
             .arg(checkout)
             .env("XDG_STATE_HOME", &state)
             .output()
@@ -955,6 +955,14 @@ fn updater_for_two_checkout_paths_contends_for_the_same_host_lock() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("host transaction lock"));
     }
     FileExt::unlock(&lock).unwrap();
+    let empty = updater()
+        .args(["--retire", "--flake"])
+        .arg(fixture.path().join("second"))
+        .env("XDG_STATE_HOME", &state)
+        .output()
+        .unwrap();
+    assert_eq!(empty.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no pending transaction"));
     let after_release = updater()
         .args(["--no-commit", "--flake"])
         .arg(fixture.path().join("second"))
