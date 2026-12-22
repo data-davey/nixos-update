@@ -1,0 +1,176 @@
+# Architecture
+
+[Back to README](../README.md)
+
+## Design principles
+
+nixos-update coordinates native Nix and Git operations rather than introducing a new configuration language or deployment control plane. It separates candidate validation from changes to the live checkout and records durable evidence at transaction boundaries.
+
+## The problem
+
+A flake lock file pins shared dependencies, but a successful build for one
+machine does not establish that other configurations will build. A shared
+update can affect workstations, servers and machines of different
+architectures. Independently updating each machine can also produce
+different dependency revisions.
+
+For an individual machine, a typical manual update is:
+
+```sh
+nix flake update
+sudo nixos-rebuild switch --flake .
+git add flake.lock
+git commit -m 'Update flake inputs'
+```
+
+The commands work well individually. Coordinating them across a shared
+configuration and handling partial failures requires additional work:
+
+| What happens | What you are left with |
+| --- | --- |
+| A candidate fails to build | A conventional update may already have changed the live lock. |
+| One host builds but another fails | The shared update is not validated for every intended host. |
+| Activation succeeds but the commit fails | The running system uses inputs not recorded in Git. |
+| An optional push fails | The local commit may exist while the remote remains behind. |
+| An update is interrupted | Completed operations must be established before proceeding. |
+
+nixos-update builds before installing the candidate lock, validates selected
+hosts together and records progress during activation or publication.
+NixOS generations remain useful for rollback, but rolling back a system
+does not automatically reconcile the lock file or Git history.
+
+## How it works
+
+```mermaid
+flowchart TD
+    A[Validate configuration and Git state] --> B[Resolve new inputs privately]
+    B --> C{Inputs changed?}
+    C -- No --> D[Exit without an update]
+    C -- Yes --> E[Build and verify selected candidate outputs]
+    E --> F{Mode}
+    F -- Build-only --> G[Report verified hosts]
+    F -- Local update --> H[Install lock and switch local system]
+    H --> I[Verify activation]
+    I --> J[Commit lock by default]
+    F -- Publish --> K[Install and commit lock]
+    K --> L[Validate selected hosts at the exact commit]
+    J --> M[Push if requested]
+    L --> M
+```
+
+During a normal update, the tool maintains a private transaction journal
+and checks for unexpected changes to the repository and system. It
+stops rather than blindly repeating an operation whose outcome is uncertain.
+
+The result is a repeatable, build-first update process. It is not an atomic
+transaction across NixOS and Git: failures after installation or activation
+can still require manual recovery. See [Safety](safety.md) for the boundaries
+of these guarantees.
+
+## Candidate validation and publication
+
+For changed inputs, build-only discovers configuration keys in the private
+candidate and verifies the selection before starting any build. Names can
+contain ASCII letters, digits, underscores, dots and hyphens. The command
+reports the hosts it verified and stops at the first failure. Nix chooses
+builders and substitutes using its configuration. An unchanged-input run
+reports the input result without validating any host.
+
+Publication follows the same candidate build process, then installs and
+commits the exact lock. It builds the selected outputs at the clean commit
+before reporting success or pushing. A flake can use Git revision metadata
+to produce different outputs between these two builds. With `--all-hosts`,
+the committed host set must match the candidate host set. Publication and
+its recovery leave the coordinator's system profiles intact and require
+no sudo or rebuild executable. Deployment is a separate operator action.
+
+## Transaction evidence and verification
+
+Before activation or publication, the updater checks checkout permissions
+and tests rename exchange in the selected staging directory. Local activation also checks
+system identity and the installed rebuild executable. The updater builds
+from a private snapshot containing the candidate lock. Before replacing the
+live lock, it roots the built closures and records the original and candidate
+locks. A build failure leaves the live lock in place.
+
+On a shared mount and filesystem, installation exchanges the candidate at
+`active/displaced.lock` with the live lock. Across a rename boundary, it
+uses `.git/nixos-update-<transaction-id>/displaced.lock` for the exchange.
+This mode-0700 directory is outside the worktree seen by Git and the flake
+build. The exchange preserves the original inode there throughout activation,
+commit, push and any uncertain outcome. After durable completion the updater
+archives its verified bytes in private state, syncs the archive, then removes
+the staging file and directory. Both layouts retain `original.lock`,
+`candidate.lock` and the completed transaction's `displaced.lock` in history.
+
+Activation verification requires a successful switch exit, the same boot,
+and both `/run/current-system` and `/nix/var/nix/profiles/system` pointing
+to the built closure. Service health and booting a new generation are
+outside that check. After activation, the updater verifies the commit's
+parent, changed path, and lock contents. With `--push`, it uses a non-forced
+push of that commit ID to the full branch ref. The updater checks the upstream
+tip before dispatch and records delivery when Git acknowledges the push or the
+verified transaction commit is already the upstream tip. Other
+writers can change the branch between the check and the push or after it.
+
+The host and repository locks coordinate updater invocations. See [safety boundaries](safety.md#safeguards-and-failure-handling) for external writers and [recovery](recovery.md) for interrupted transactions. Retirement records an operator acknowledgement separately from successful activation and delivery receipts.
+
+## Progress and system reporting
+
+The default display writes timed operation messages to stderr. Ordinary command
+results remain on stdout, including one configuration per line for
+`--list-hosts`. Terminals, CI logs and redirected files use plain lines without
+colour or cursor controls. Every 20 seconds during a supervised command, a
+waiting message identifies the operation and elapsed time. A waiting message
+can also mean Nix is evaluating, fetching substitutes or waiting for a builder.
+
+In the two-host VM publication fixture, the second configuration produced
+these lines during candidate and committed-revision validation (excerpt):
+
+```text
+[2/2] Candidate validation for vm.peer...
+[2/2] Candidate validation for vm.peer completed (11s)
+Validated vm.peer: h472b5bsb4fg9b7xjq0qkdq4w59bgng6-nixos-system-vm-27.05.19700101.dirty | NixOS 27.05.19700101.dirty | configured kernel 6.18.65
+[2/2] Clean revision validation for vm.peer...
+[2/2] Clean revision validation for vm.peer completed (10s)
+```
+
+A terminal check with delayed input resolution produced:
+
+```text
+Waiting for Resolve flake inputs — elapsed 20s
+```
+
+A resolution failure in the CLI fixture ended before the build:
+
+```text
+Resolve flake inputs failed (0s)
+input resolution failed: Nix could not resolve flake inputs (exit status 1): subprocess diagnostics withheld because they may contain credentials
+Check failed (0s)
+```
+
+For local activation, the canonical target of `/run/current-system` identifies
+the activated closure. Its store identity distinguishes configurations even
+when their version strings agree. The display also identifies the system
+profile and booted closure. A generation number requires a matching profile
+closure and an identifiable system generation link. The comparison uses the
+verified build output before installing the candidate lock.
+
+NixOS version comes from the closure's `nixos-version`. A single kernel module
+release directory identifies its configured kernel release. The running
+release comes from the kernel. After a verified activation, the updater
+compares the running release and, where identifiable, the canonical booted
+and configured kernel images. A reboot message concerns the kernel only.
+Missing or ambiguous metadata appears as unavailable. Runtime health,
+service health and the next boot require separate verification.
+
+Use `-v` or `--verbose` for full Nix store paths and durable journal phases.
+Use `-q` or `--quiet` for command results, errors, recovery instructions and
+the final timed outcome. Choose one output level per invocation. All levels
+use classified subprocess errors, including the GitHub rate-limit diagnostic.
+Raw build events, package diffs, authentication diagnostics and command
+environments are excluded. A full log pipe can drop progress messages. On inherited terminals that
+deny nonblocking access, the updater reports operation boundaries and omits
+waiting notices so it can keep draining subprocess output. Live package counts and percentage estimates are
+unavailable. Publication reports candidate and clean-revision validation on
+the coordinator. Running systems and generations on remote hosts are unknown.
