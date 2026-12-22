@@ -396,3 +396,67 @@ fn publish_resumes_the_verified_commit_and_cleans_staging() {
         journal.commit.unwrap()
     );
 }
+
+#[test]
+fn confirmed_retirement_recovers_after_displaced_inode_unlink() {
+    let (_repo, _same, _system, _, initial, baseline, candidate, fake, paths, _, _, original) =
+        setup(false);
+    let Some(second) = separate_state(&initial.root) else {
+        return;
+    };
+    let receiver = tempfile::tempdir().unwrap();
+    let state = configure_publish_upstream(&initial, receiver.path());
+    let store = JournalStore::new(second.path().join("active"));
+    let cli = Cli::try_parse_from(["update", "--push"]).unwrap();
+    fail_next_write_of(Phase::PushStarted);
+    run_update(
+        &fake,
+        &cli,
+        &state,
+        &baseline,
+        &candidate,
+        "host",
+        &paths,
+        store.directory(),
+    )
+    .unwrap_err();
+    let pending = store.load().unwrap();
+    assert_eq!(pending.phase, Phase::Committed);
+    git::git_text(&SystemRunner, &state.root, ["push", "origin", "main"]).unwrap();
+    let directory = stage(&pending);
+    let saved = directory.with_extension("saved");
+    fs::rename(&directory, &saved).unwrap();
+    fs::create_dir(&directory).unwrap();
+    assert!(
+        retire_reconciled(&fake, &store, &state.root, &paths, || panic!(
+            "substituted staging"
+        ))
+        .is_err()
+    );
+    fs::remove_dir(&directory).unwrap();
+    fs::rename(saved, &directory).unwrap();
+    fail_next_boundary(Boundary::UnlinkSync);
+    assert!(retire_reconciled(&fake, &store, &state.root, &paths, || Ok(true)).is_err());
+    assert_eq!(store.load().unwrap().phase, Phase::Retired);
+    assert!(!directory.join("displaced.lock").exists());
+    assert_eq!(
+        fs::read(store.directory().join("displaced.lock")).unwrap(),
+        original
+    );
+    retire_reconciled(&fake, &store, &state.root, &paths, || {
+        panic!("already confirmed")
+    })
+    .unwrap();
+    assert!(!directory.exists());
+    assert!(!store.exists());
+    let archive = JournalStore::new(
+        second
+            .path()
+            .join(format!("retired-{}", pending.transaction_id)),
+    );
+    assert_eq!(archive.load().unwrap().phase, Phase::Retired);
+    assert_eq!(
+        fs::read(archive.directory().join("displaced.lock")).unwrap(),
+        original
+    );
+}

@@ -29,6 +29,7 @@ pub enum Phase {
     RestoreStarted,
     Aborted,
     Completed,
+    Retired,
     RecoveryRequired,
 }
 
@@ -109,7 +110,18 @@ impl PublishEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retirement {
+    pub from: Phase,
+    pub head: String,
+    pub upstream_tip: Option<String>,
+    pub lock_hash: String,
+    pub system: Option<SystemSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Journal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<Retirement>,
     pub schema_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub staging_id: Option<FileIdentity>,
@@ -154,6 +166,14 @@ impl Journal {
             })
     }
 
+    pub fn can_retire_from(&self, phase: Phase) -> bool {
+        matches!(
+            phase,
+            Phase::Committed | Phase::RevisionValidated | Phase::PushStarted | Phase::Pushed
+        ) && !self.push_quiescence_unknown()
+            && self.publish().is_none_or(|p| p.revision.is_some())
+    }
+
     pub fn checkout_staging(&self) -> bool {
         self.schema_version == 5
     }
@@ -188,7 +208,9 @@ pub struct JournalStart {
 
 #[derive(Debug, Error)]
 pub enum JournalError {
-    #[error("a transaction journal already exists; use --resume or recover it manually")]
+    #[error(
+        "a transaction journal already exists; use --resume to finish or --retire after reconciliation"
+    )]
     Existing,
     #[error("cannot access transaction state at {path}: {source}")]
     Io { path: PathBuf, source: io::Error },
@@ -257,6 +279,7 @@ impl JournalStore {
             .unwrap_or_default()
             .as_nanos();
         let journal = Journal {
+            retirement: None,
             schema_version: if start.checkout_staging { 5 } else { 4 },
             staging_id: None,
             transaction_id: format!("{}-{now}", std::process::id()),
@@ -447,7 +470,10 @@ impl JournalStore {
 
     pub fn remove_completed(&self, journal: &Journal) -> Result<(), JournalError> {
         validate_evidence(journal)?;
-        if !matches!(journal.phase, Phase::Completed | Phase::Aborted) {
+        if !matches!(
+            journal.phase,
+            Phase::Completed | Phase::Aborted | Phase::Retired
+        ) {
             return Err(JournalError::InvalidTransition {
                 from: journal.phase,
                 to: Phase::Completed,
@@ -494,7 +520,26 @@ impl JournalStore {
 fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
     use Phase::*;
     let invalid = || JournalError::Corrupt("phase evidence is incomplete or inconsistent".into());
-    let phase = journal.recovery_from.unwrap_or(journal.phase);
+    let previous = match (&journal.retirement, journal.phase) {
+        (Some(record), Retired)
+            if valid_commit_id(&record.head)
+                && record.upstream_tip.is_some() == journal.upstream.is_some()
+                && record.upstream_tip.as_deref().is_none_or(valid_commit_id)
+                && valid_digest(&record.lock_hash)
+                && match (&record.system, journal.publish()) {
+                    (Some(system), None) => valid_system(system),
+                    (None, Some(_)) => true,
+                    _ => false,
+                }
+                && journal.can_retire_from(record.from)
+                && journal.recovery_from.is_none_or(|from| from == record.from) =>
+        {
+            record.from
+        }
+        (None, phase) if phase != Retired => phase,
+        _ => return Err(invalid()),
+    };
+    let phase = journal.recovery_from.unwrap_or(previous);
     let flags = &journal.flags;
     let publish = journal.publish();
     if !matches!(journal.schema_version, 4 | 5)
@@ -511,10 +556,11 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
                     .is_none_or(|lock| lock.device != id.device || lock.uid != id.uid)
         })
         || journal.operation.is_none()
-        || (journal.phase == RecoveryRequired) != journal.recovery_from.is_some()
+        || journal.phase != Retired
+            && (journal.phase == RecoveryRequired) != journal.recovery_from.is_some()
         || journal
             .recovery_from
-            .is_some_and(|phase| matches!(phase, RecoveryRequired | Completed | Aborted))
+            .is_some_and(|phase| matches!(phase, RecoveryRequired | Completed | Aborted | Retired))
         || !journal.repository.is_absolute()
         || !journal.branch.as_deref().is_some_and(valid_ref_name)
         || !valid_commit_id(&journal.original_head)
@@ -684,7 +730,7 @@ fn allowed(journal: &Journal, to: Phase) -> bool {
     let from = journal.phase;
     let publish = journal.publish().is_some();
     match (from, to) {
-        (Completed | Aborted | RecoveryRequired, _) => false,
+        (Completed | Aborted | RecoveryRequired | Retired, _) => false,
         (_, RecoveryRequired) => true,
         (Prepared, BuildStarted | Aborted)
         | (BuildStarted, Built | Aborted)

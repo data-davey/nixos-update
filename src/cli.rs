@@ -7,7 +7,7 @@ use clap::{ArgGroup, Parser};
 #[command(
     after_long_help = "By default, timed operations and 20-second waiting notices go to stderr as plain lines. Local updates compare activated and verified candidate closure identities and kernel releases before installation. After verification, kernel evidence determines the reboot message. Multi-host builds identify each selected configuration, and publication validates the exact Git commit. Remote runtime state and service health require separate verification. All output levels withhold raw command diagnostics."
 )]
-#[command(group(ArgGroup::new("mode").args(["check", "dry_run", "build_only", "list_hosts", "publish", "resume"]).multiple(false)))]
+#[command(group(ArgGroup::new("mode").args(["check", "dry_run", "build_only", "list_hosts", "publish", "resume", "retire"]).multiple(false)))]
 pub struct Cli {
     /// Show full closure paths and verified transaction phases on stderr
     #[arg(short, long, conflicts_with = "quiet")]
@@ -54,6 +54,9 @@ pub struct Cli {
     /// Resume a recorded interrupted transaction
     #[arg(long)]
     pub resume: bool,
+    /// Archive a manually reconciled or superseded transaction after confirmation
+    #[arg(long)]
+    pub retire: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,7 @@ pub enum Mode {
     ListHosts,
     Publish,
     Resume,
+    Retire,
 }
 
 impl Cli {
@@ -81,6 +85,8 @@ impl Cli {
             Mode::Publish
         } else if self.resume {
             Mode::Resume
+        } else if self.retire {
+            Mode::Retire
         } else {
             Mode::Update
         }
@@ -92,8 +98,10 @@ impl Cli {
         {
             return Err("Git options apply only to update or publish".into());
         }
-        if matches!(self.mode(), Mode::ListHosts | Mode::Resume) && !self.inputs.is_empty() {
-            return Err("--input has no effect with --list-hosts or --resume".into());
+        if matches!(self.mode(), Mode::ListHosts | Mode::Resume | Mode::Retire)
+            && !self.inputs.is_empty()
+        {
+            return Err("--input has no effect with --list-hosts or recovery modes".into());
         }
         for input in &self.inputs {
             if input.is_empty() || input.starts_with('-') || input.split('/').any(str::is_empty) {
@@ -101,9 +109,12 @@ impl Cli {
             }
         }
         if !self.hosts.is_empty()
-            && matches!(self.mode(), Mode::Check | Mode::ListHosts | Mode::Resume)
+            && matches!(
+                self.mode(),
+                Mode::Check | Mode::ListHosts | Mode::Resume | Mode::Retire
+            )
         {
-            return Err("--host has no effect with --check, --list-hosts or --resume".into());
+            return Err("--host has no effect with --check, --list-hosts or recovery modes".into());
         }
         if (self.hosts.len() > 1 || self.all_hosts)
             && !matches!(self.mode(), Mode::BuildOnly | Mode::Publish)

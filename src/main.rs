@@ -62,7 +62,7 @@ fn run(cli: Cli) -> i32 {
     };
     let mutating = matches!(
         cli.mode(),
-        cli::Mode::Update | cli::Mode::Publish | cli::Mode::Resume
+        cli::Mode::Update | cli::Mode::Publish | cli::Mode::Resume | cli::Mode::Retire
     );
     let _host_lock = if mutating {
         match repository_lock::RepositoryLock::acquire_host(&canonical_flake) {
@@ -100,11 +100,34 @@ fn run(cli: Cli) -> i32 {
             .expect("update has a transaction directory");
         if transaction::JournalStore::new(path).exists() {
             eprintln!(
-                "A transaction is pending at {}. Resume using its recorded checkout or follow README.md manual recovery.",
+                "A transaction is pending at {}. Use --resume to finish, or --retire after manual reconciliation, with the recorded checkout.",
                 path.display()
             );
             return 9;
         }
+    }
+    if cli.mode() == cli::Mode::Retire {
+        let store = transaction::JournalStore::new(transaction_directory.as_ref().unwrap());
+        return match workflow::retire_reconciled(
+            &runner,
+            &store,
+            &canonical_flake,
+            &workflow::SystemPaths::default(),
+            || {
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                Ok(answer.trim() == "RETIRE")
+            },
+        ) {
+            Ok(()) => {
+                println!("Archived the manually reconciled transaction.");
+                0
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                9
+            }
+        };
     }
     if cli.mode() == cli::Mode::Resume {
         let state_dir = transaction_directory
@@ -118,6 +141,10 @@ fn run(cli: Cli) -> i32 {
                 return 9;
             }
         };
+        if journal.phase == transaction::Phase::Retired {
+            eprintln!("Retirement already confirmed. Run --retire to finish archival.");
+            return 9;
+        }
         if matches!(
             journal.phase,
             transaction::Phase::Completed | transaction::Phase::Aborted
@@ -382,7 +409,9 @@ fn run(cli: Cli) -> i32 {
             );
             report_mutation(result, directory, &canonical_flake)
         }
-        cli::Mode::ListHosts | cli::Mode::Resume => unreachable!("mode already handled"),
+        cli::Mode::ListHosts | cli::Mode::Resume | cli::Mode::Retire => {
+            unreachable!("mode already handled")
+        }
     }
 }
 

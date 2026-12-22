@@ -24,12 +24,13 @@ nixos-update [OPTIONS]
   --no-commit           Activate without committing or pushing
   --push                Push the verified update or publication to a supported upstream
   --no-push             Commit locally (the default)
-  --resume              Resume a recorded interrupted transaction
+  --resume              Complete a recoverable interrupted transaction
+  --retire              Archive a manually reconciled or superseded transaction
   --help
   --version
 ```
 
-By default, update all inputs, activate the local host and commit locally. `--push` is opt-in in update and publication. It conflicts with `--no-commit` and `--no-push`. The journal retains the operation and push decision on resume. `--check`, `--dry-run`, `--list-hosts`, `--build-only`, `--publish`, and `--resume` are mutually exclusive. Allow repeated `--host` or `--all-hosts` in build-only and publish. The two selectors conflict. Require explicit host selection and a commit for publication. Discovery, check, dry-run and build-only may fetch inputs or populate Nix caches and the store. They leave the live lock, Git index, refs, working tree and profiles intact.
+By default, update all inputs, activate the local host and commit locally. `--push` is opt-in in update and publication. It conflicts with `--no-commit` and `--no-push`. The journal retains the operation and push decision on resume. `--check`, `--dry-run`, `--list-hosts`, `--build-only`, `--publish`, `--resume`, and `--retire` are mutually exclusive. Allow repeated `--host` or `--all-hosts` in build-only and publish. The two selectors conflict. Require explicit host selection and a commit for publication. Discovery, check, dry-run and build-only may fetch inputs or populate Nix caches and the store. They leave the live lock, Git index, refs, working tree and profiles intact.
 
 Exit codes: 0 success (including no changes), 2 invalid arguments/configuration, 3 failed preflight, 4 input resolution failure, 5 build failure, 6 activation failure, 7 commit failure, 8 push failure, 9 recovery or concurrency conflict. In check mode report available updates in text; do not treat them as failures.
 
@@ -84,6 +85,13 @@ Use durable intent and observed outcome for each side effect. The local activati
 Record the operation before dispatching a build. For publish, proceed from LockInstalled directly to CommitStarted. Committed permits first clean revision validation. RevisionValidationStarted records its intent, and RevisionValidated permits local completion or the first requested push. A failed or interrupted validation requires inspection. Local activation retains its switch phases and can proceed from Committed to its first requested push. Abort, reconciliation and diagnostics follow the recorded operation.
 
 Resume only when durable evidence and fresh observations justify the next transition. Preserve original, candidate and displaced lock data and root the closures until known completion or manual reconciliation. A missing activation receipt or uncertain hook execution requires a manual stop. For a pending push, including PushStarted without a receipt, query the bound upstream after verifying the transaction. Push from the starting commit, or record delivery if the tip equals the verified transaction commit. A missing or unexpected tip or unavailable remote preserves the journal for subsequent recovery. An explicit process-supervision failure still requires inspection. Pushed permits local completion. Never force-push or create a duplicate commit on resume.
+
+Retirement acquires the same locks and verifies recorded commit, staging,
+closure and upstream evidence against the recorded checkout. Allow advanced
+tips only with verified historical inclusion and explicit acknowledgement
+of manual reconciliation. Persist a distinct Retired outcome before staging
+cleanup and atomic archival. Keep all lock evidence and existing receipts.
+Retry interrupted archival with `--retire`.
 
 Sync the directories that make the state path reachable, then publish a complete journal before live effects. Retire a complete terminal journal by moving it out of the active slot. Validate phase, operation and required receipts before either continuation or retirement. Interpret supported older journals as local activation only. Incomplete legacy or corrupt active state blocks fresh mutation. Supervise the direct child and Linux-adopted descendants. Bound waits after cancellation or direct-child exit, and preserve the active intent if process ownership is uncertain.
 

@@ -11,6 +11,8 @@ use std::{
 
 use thiserror::Error;
 
+mod retirement;
+pub use retirement::retire_reconciled;
 mod staging;
 use staging::{CheckoutStage, ExchangePaths};
 
@@ -369,6 +371,11 @@ pub fn resume<R: CommandRunner>(
         if journal.repository != state.root {
             return Err(WorkflowError::Recovery(
                 "journal belongs to a different repository".into(),
+            ));
+        }
+        if journal.phase == Phase::Retired {
+            return Err(WorkflowError::Recovery(
+                "run --retire to finish confirmed archival".into(),
             ));
         }
         let phase = journal.recovery_from.unwrap_or(journal.phase);
@@ -968,6 +975,23 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_repository_identity()?;
         self.check_system(true)?;
         self.check_live_candidate()?;
+        self.verify_commit_contents(commit)?;
+        let snapshot =
+            git::safety_snapshot(self.runner, &self.state.root).map_err(RevalidationError::from)?;
+        if snapshot.head != commit || snapshot.branch != self.journal.branch {
+            return Err(self.manual("branch or HEAD changed"));
+        }
+        git::revalidate(
+            self.runner,
+            &self.state.root,
+            &snapshot,
+            &self.journal.candidate_lock_hash,
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn verify_commit_contents(&self, commit: &str) -> Result<(), WorkflowError> {
         let revision = self.git_text(["rev-list", "--parents", "-n", "1", commit])?;
         let expected_revision = format!("{commit} {}", self.journal.original_head);
         let changed = self.git_text([
@@ -991,18 +1015,6 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 self.manual("commit does not preserve the expected parent, paths or lock entry")
             );
         }
-        let snapshot =
-            git::safety_snapshot(self.runner, &self.state.root).map_err(RevalidationError::from)?;
-        if snapshot.head != commit || snapshot.branch != self.journal.branch {
-            return Err(self.manual("branch or HEAD changed"));
-        }
-        git::revalidate(
-            self.runner,
-            &self.state.root,
-            &snapshot,
-            &self.journal.candidate_lock_hash,
-            false,
-        )?;
         Ok(())
     }
 
@@ -1356,7 +1368,10 @@ fn retire(
     if journal.checkout_staging() {
         // Re-read and sync terminal evidence and both backups before releasing
         // the original inode. A retry may observe either side of each unlink.
-        if !matches!(journal.phase, Phase::Completed | Phase::Aborted) || store.load()? != *journal
+        if !matches!(
+            journal.phase,
+            Phase::Completed | Phase::Aborted | Phase::Retired
+        ) || store.load()? != *journal
         {
             return Err(WorkflowError::Recovery(
                 "terminal evidence changed before staging cleanup".into(),
@@ -1462,6 +1477,7 @@ fn same_permissions(left: &Metadata, right: &Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod retirement;
     mod separate_filesystems;
     use super::*;
     use crate::{

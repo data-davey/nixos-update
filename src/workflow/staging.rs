@@ -157,7 +157,7 @@ impl CheckoutStage {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        if journal.phase == Phase::Completed {
+        if matches!(journal.phase, Phase::Completed | Phase::Retired) {
             let exchange = journal
                 .exchange
                 .as_ref()
@@ -241,6 +241,21 @@ impl ExchangePaths {
             live: stage.live,
             staged,
         })
+    }
+
+    pub(super) fn verify_displaced(&self, journal: &Journal) -> io::Result<()> {
+        let exchange = journal
+            .exchange
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing lock exchange"))?;
+        verify_file(
+            self.inspector,
+            &self.staged,
+            c"displaced.lock",
+            &exchange.original,
+            &journal.original_lock_hash,
+        )?;
+        Ok(())
     }
 
     pub(super) fn verify(
