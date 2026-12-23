@@ -41,16 +41,7 @@ fn main() {
     });
     let start = std::time::Instant::now();
     let code = run(cli);
-    let (label, style) = if code == 0 {
-        ("Finished", Style::Success)
-    } else {
-        ("Failed", Style::Error)
-    };
-    progress::status(
-        label,
-        style,
-        format_args!("{mode:?} ({})", progress::elapsed(start.elapsed())),
-    );
+    progress::finish(mode, code, start.elapsed());
     std::process::exit(code);
 }
 
@@ -63,7 +54,9 @@ fn run(cli: Cli) -> i32 {
         error!("nixos-update must run as an ordinary user");
         return 3;
     }
-    progress::section("Preflight");
+    if progress::verbose() {
+        progress::section("Preflight");
+    }
     let canonical_flake = match std::fs::canonicalize(&cli.flake) {
         Ok(path) => path,
         Err(error) => {
@@ -118,8 +111,9 @@ fn run(cli: Cli) -> i32 {
         }
     }
     if cli.mode() == cli::Mode::Retire {
-        progress::section("Recovery");
         let store = transaction::JournalStore::new(transaction_directory.as_ref().unwrap());
+        progress::header(None, None, None, None);
+        progress::section("Recovery");
         return match workflow::retire_reconciled(
             &runner,
             &store,
@@ -142,7 +136,6 @@ fn run(cli: Cli) -> i32 {
         };
     }
     if cli.mode() == cli::Mode::Resume {
-        progress::section("Recovery");
         let state_dir = transaction_directory
             .as_ref()
             .expect("resume has a transaction directory");
@@ -154,6 +147,13 @@ fn run(cli: Cli) -> i32 {
                 return 9;
             }
         };
+        let targets = journal.publish().map(|p| p.hosts.join(", "));
+        identity::header(
+            targets.as_deref().or(Some(&journal.host)),
+            journal.branch.as_deref(),
+            targets.is_none(),
+        );
+        progress::section("Recovery");
         if journal.phase == transaction::Phase::Retired {
             eprintln!("Retirement already confirmed. Run --retire to finish archival.");
             return 9;
@@ -193,12 +193,7 @@ fn run(cli: Cli) -> i32 {
         };
         return match workflow::resume(&runner, &store, &state, &workflow::SystemPaths::default()) {
             Ok(message) => {
-                progress::result(
-                    "Complete",
-                    Style::Success,
-                    "Complete: ",
-                    format_args!("{message}"),
-                );
+                progress::record(|s| s.disposition = Some(message));
                 0
             }
             Err(error) => {
@@ -215,23 +210,27 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     };
-    let baseline = match progress::operation("Snapshot starting revision and lock", || {
-        git::safety_snapshot(&runner, &state.root)
-    }) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            error!("preflight failed: {error}");
-            return 3;
-        }
-    };
+    let baseline =
+        match progress::internal("Recorded", "Snapshot starting revision and lock", || {
+            git::safety_snapshot(&runner, &state.root)
+        }) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                error!("preflight failed: {error}");
+                return 3;
+            }
+        };
     if baseline.head != state.head || baseline.branch != state.branch {
         error!("Git changed during preflight");
         return 9;
     }
-    if !cli.quiet && cli.mode() != cli::Mode::ListHosts {
-        if let Some(branch) = &state.branch {
-            progress::line(format_args!("Branch: {branch}"));
-        }
+    let targets = cli.hosts.join(", ");
+    identity::header(
+        (!targets.is_empty()).then_some(targets.as_str()),
+        state.branch.as_deref(),
+        cli.mode() == cli::Mode::Update,
+    );
+    if progress::verbose() && cli.mode() != cli::Mode::ListHosts {
         println!(
             "Preflight passed for {:?}: {} (HEAD {})",
             cli.mode(),
@@ -280,7 +279,6 @@ fn run(cli: Cli) -> i32 {
         }
         return 0;
     }
-    progress::section("Inputs");
     let candidate = match nix::resolve(&runner, source, &cli.inputs) {
         Ok(candidate) => candidate,
         Err(error) => {
@@ -302,13 +300,28 @@ fn run(cli: Cli) -> i32 {
         error!("concurrency conflict: {error}");
         return 9;
     }
+    let changed = candidate
+        .changes
+        .iter()
+        .filter(|c| !c.node_id.is_empty())
+        .count();
+    progress::record(|s| {
+        s.inputs = Some(match changed {
+            0 if candidate.changes.is_empty() => "inputs unchanged".into(),
+            0 => "input graph changed".into(),
+            1 => "1 input changed".into(),
+            n => format!("{n} inputs changed"),
+        })
+    });
     if candidate.changes.is_empty() {
-        progress::result(
-            "Unchanged",
-            Style::Muted,
-            "Inputs: ",
-            format_args!("no changes"),
-        );
+        if !progress::combined_terminal() || cli.mode() != cli::Mode::Update {
+            progress::result(
+                "Unchanged",
+                Style::Muted,
+                "Inputs: ",
+                format_args!("no changes"),
+            );
+        }
         let skipped = match cli.mode() {
             cli::Mode::Publish => {
                 if cli.pushes() {
@@ -327,10 +340,12 @@ fn run(cli: Cli) -> i32 {
             return 0;
         }
     }
-    progress::line(format_args!(
-        "Candidate lock SHA-256: {}",
-        transaction::hash(candidate.lock())
-    ));
+    if progress::verbose() {
+        progress::line(format_args!(
+            "Candidate lock SHA-256: {}",
+            transaction::hash(candidate.lock())
+        ));
+    }
     if matches!(
         cli.mode(),
         cli::Mode::Update | cli::Mode::BuildOnly | cli::Mode::Publish
@@ -343,13 +358,24 @@ fn run(cli: Cli) -> i32 {
     if !candidate.changes.is_empty()
         && (progress::visible() || matches!(cli.mode(), cli::Mode::Check | cli::Mode::DryRun))
     {
-        println!("Input changes:");
+        if progress::combined_terminal() {
+            progress::section("Inputs");
+        } else {
+            println!("Input changes:");
+        }
         for change in &candidate.changes {
             progress::result(
                 "Updated",
                 Style::Success,
                 "  ",
-                format_args!("{}", change.summary()),
+                format_args!(
+                    "{}",
+                    if progress::verbose() {
+                        change.summary()
+                    } else {
+                        change.compact()
+                    }
+                ),
             );
         }
     }
@@ -377,7 +403,7 @@ fn run(cli: Cli) -> i32 {
                     return 5;
                 }
             };
-            let hosts = match progress::operation("Select candidate hosts", || {
+            let hosts = match progress::internal("Selected", "Select candidate hosts", || {
                 select_build_hosts(&cli, &runner, &available)
             }) {
                 Ok(hosts) => hosts,
@@ -386,11 +412,13 @@ fn run(cli: Cli) -> i32 {
                     return 2;
                 }
             };
-            progress::line(format_args!(
-                "Validating {} configurations: {}. Remote running systems and generations unknown.",
-                hosts.len(),
-                hosts.join(", ")
-            ));
+            if progress::verbose() {
+                progress::line(format_args!(
+                    "Validating {} configurations: {}. Remote running systems and generations unknown.",
+                    hosts.len(),
+                    hosts.join(", ")
+                ));
+            }
             if cli.mode() == cli::Mode::BuildOnly {
                 return build_only(&hosts, &runner, &state, &baseline, &candidate);
             }
@@ -410,7 +438,7 @@ fn run(cli: Cli) -> i32 {
                     return 2;
                 }
             };
-            if progress::visible() {
+            if progress::verbose() {
                 println!("Target configuration: {}#{host}", state.root.display());
             }
             let directory = transaction_directory
@@ -441,12 +469,7 @@ fn report_mutation(
 ) -> i32 {
     match result {
         Ok(message) => {
-            progress::result(
-                "Complete",
-                Style::Success,
-                "Complete: ",
-                format_args!("{message}"),
-            );
+            progress::record(|s| s.disposition = Some(message));
             0
         }
         Err(error) => {
@@ -487,11 +510,12 @@ fn build_only<R: CommandRunner>(
 ) -> i32 {
     progress::section("Build");
     for (index, host) in hosts.iter().enumerate() {
-        if progress::visible() {
+        if progress::verbose() {
             println!("Target configuration: {}#{host}", state.root.display());
         }
         let root = candidate.build_root(index);
         let result = progress::operation(
+            "Verified",
             format!(
                 "[{}/{}] Build candidate system {host}",
                 index + 1,
@@ -507,7 +531,15 @@ fn build_only<R: CommandRunner>(
             },
         );
         match result {
-            Ok(closure) => println!("Build: {host} successful ({})", identity::closure(&closure)),
+            Ok(closure) if progress::verbose() => {
+                println!("Build: {host} successful ({})", identity::closure(&closure))
+            }
+            Ok(_) => progress::result(
+                "Verified",
+                Style::Success,
+                "Build: verified ",
+                format_args!("{host}"),
+            ),
             Err(error) => {
                 error!("Build failed for {host}: {error}");
                 if index > 0 {
@@ -531,7 +563,9 @@ fn build_only<R: CommandRunner>(
         return 9;
     }
     println!("Build-only: verified {}.", hosts.join(", "));
-    println!("Build-only: live lock, Git state, and system profiles were not changed.");
+    if !progress::combined_terminal() || progress::verbose() {
+        println!("Build-only: live lock, Git state, and system profiles were not changed.");
+    }
     0
 }
 

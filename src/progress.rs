@@ -28,6 +28,7 @@ pub fn verbose() -> bool {
 #[derive(Clone, Copy, Default)]
 struct Display {
     live: bool,
+    unicode: bool,
     stdout_rich: bool,
     stdout_color: bool,
     stderr_color: bool,
@@ -48,6 +49,7 @@ impl Display {
         };
         Self {
             live: stderr && !simple,
+            unicode: false,
             stdout_rich: stdout && !simple,
             stdout_color: colors(stdout),
             stderr_color: colors(stderr),
@@ -79,6 +81,15 @@ pub fn init(color: crate::cli::Color) {
             .is_ok()
             && terminal_width().is_some();
     }
+    display.unicode = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+        .is_some_and(|locale| {
+            locale
+                .to_ascii_lowercase()
+                .replace('-', "")
+                .contains("utf8")
+        });
     DISPLAY.set(display);
 }
 
@@ -99,6 +110,7 @@ pub fn clear() {
 #[derive(Clone, Copy)]
 pub enum Style {
     Heading,
+    Active,
     Success,
     Warning,
     Error,
@@ -110,6 +122,7 @@ fn styled(text: &str, style: Style, color: bool) -> String {
         return text.into();
     }
     let code = match style {
+        Style::Active => "36",
         Style::Heading => "1;34",
         Style::Success => "32",
         Style::Warning => "33",
@@ -189,7 +202,117 @@ pub fn line(message: fmt::Arguments<'_>) {
         );
     }
 }
+pub fn combined_terminal() -> bool {
+    let display = DISPLAY.get();
+    visible() && display.stdout_rich && display.live
+}
+
+pub fn header(
+    host: Option<&str>,
+    release: Option<&str>,
+    branch: Option<&str>,
+    generation: Option<u64>,
+) {
+    if !visible() {
+        return;
+    }
+    let mut fields = Vec::new();
+    if let Some(host) = host {
+        fields.push(host.to_string());
+    }
+    if let Some(release) = release {
+        fields.push(format!("NixOS {release}"));
+    }
+    if let Some(branch) = branch {
+        fields.push(format!("branch {branch}"));
+    }
+    if let Some(generation) = generation {
+        fields.push(format!("generation {generation}"));
+    }
+    clear();
+    let name = styled("nixos-update", Style::Heading, DISPLAY.get().stderr_color);
+    let meta = rendered_line(format_args!("{}", fields.join("  |  ")));
+    progress_line(&format!("{name}  {meta}"), false);
+}
+
+#[derive(Default)]
+pub struct Summary {
+    pub inputs: Option<String>,
+    pub system: Vec<String>,
+    pub git: Option<String>,
+    pub unchanged: bool,
+    pub disposition: Option<String>,
+}
+
+thread_local! {
+    static SUMMARY: RefCell<Summary> = RefCell::default();
+}
+
+pub fn record(update: impl FnOnce(&mut Summary)) {
+    SUMMARY.with_borrow_mut(update);
+}
+
+pub fn finish(mode: crate::cli::Mode, code: i32, duration: Duration) {
+    let mut summary = SUMMARY.take();
+    let elapsed = elapsed(duration);
+    if code != 0 {
+        status("Failed", Style::Error, format_args!("{mode:?} ({elapsed})"));
+        return;
+    }
+    let label = if summary.unchanged {
+        "Unchanged"
+    } else {
+        "Finished"
+    };
+    let style = if summary.unchanged {
+        Style::Muted
+    } else {
+        Style::Success
+    };
+    let mut fields = Vec::new();
+    if summary.unchanged {
+        fields.push("system already deployed".to_owned());
+    }
+    if let Some(inputs) = summary.inputs {
+        fields.push(inputs);
+    }
+    fields.append(&mut summary.system);
+    if let Some(git) = &summary.git {
+        fields.push(git.clone());
+    }
+    if let Some(message) = summary.disposition {
+        if combined_terminal() && !verbose() {
+            if summary.git.is_none() && !summary.unchanged {
+                fields.insert(0, message);
+            }
+            result(
+                label,
+                style,
+                "",
+                format_args!("{} ({elapsed})", fields.join("  |  ")),
+            );
+            return;
+        }
+        result(
+            "Complete",
+            Style::Success,
+            "Complete: ",
+            format_args!("{message}"),
+        );
+    }
+    if fields.is_empty() {
+        fields.push(format!("{mode:?}"));
+    }
+    status(
+        label,
+        style,
+        format_args!("{} ({elapsed})", fields.join("  |  ")),
+    );
+}
+
 struct Stage {
+    internal: bool,
+    success: &'static str,
     label: String,
     start: Instant,
     last: Instant,
@@ -198,16 +321,22 @@ struct Stage {
 pub struct Operation {
     active: bool,
 }
-pub fn begin(label: impl Into<String>) -> Operation {
+pub fn begin(success: &'static str, label: impl Into<String>) -> Operation {
+    scope(success, label, false)
+}
+
+fn scope(success: &'static str, label: impl Into<String>, internal: bool) -> Operation {
     if visible() {
         let label = label.into();
         clear();
-        if !DISPLAY.get().live {
+        if verbose() && !DISPLAY.get().live {
             line(format_args!("{label}..."));
         }
         let start = Instant::now();
         ACTIVE.with_borrow_mut(|stack| {
             stack.push(Stage {
+                internal,
+                success,
                 label,
                 start,
                 last: start,
@@ -223,10 +352,14 @@ impl Operation {
             let stage = ACTIVE.with_borrow_mut(|stack| stack.pop().unwrap());
             clear();
             let (label, style) = if outcome == "completed" {
-                ("Done", Style::Success)
+                (stage.success, Style::Success)
             } else {
                 ("Failed", Style::Error)
             };
+            self.active = false;
+            if outcome == "completed" && !verbose() {
+                return;
+            }
             let elapsed = elapsed(stage.start.elapsed());
             let message = if DISPLAY.get().live {
                 format!("{} ({elapsed})", stage.label)
@@ -242,8 +375,12 @@ impl Operation {
                 ),
                 false,
             );
-            self.active = false;
         }
+    }
+    fn run<T, E>(self, action: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let result = action()?;
+        self.done();
+        Ok(result)
     }
     pub fn done(mut self) {
         self.end("completed");
@@ -255,13 +392,19 @@ impl Drop for Operation {
     }
 }
 pub fn operation<T, E>(
+    success: &'static str,
     label: impl Into<String>,
     action: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
-    let stage = begin(label);
-    let result = action()?;
-    stage.done();
-    Ok(result)
+    begin(success, label).run(action)
+}
+
+pub fn internal<T, E>(
+    success: &'static str,
+    label: impl Into<String>,
+    action: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    scope(success, label, true).run(action)
 }
 pub fn elapsed(d: Duration) -> String {
     let s = d.as_secs();
@@ -290,11 +433,20 @@ fn terminal_width() -> Option<usize> {
         .then_some(usize::from(size.ws_col))
 }
 
-pub fn heartbeat(now: Instant, transfer: Option<(u64, u64)>, prompt: bool) {
+pub fn heartbeat(
+    now: Instant,
+    transfer: Option<(u64, u64)>,
+    builds: Option<(u64, u64)>,
+    prompt: bool,
+) {
     let live = DISPLAY.get().live && !prompt;
     ACTIVE.with_borrow_mut(|stack| {
         let hosts = stack.iter().rev().find_map(|stage| stage.hosts);
-        let Some(stage) = stack.last_mut() else {
+        let Some(stage) = stack
+            .iter_mut()
+            .rev()
+            .find(|stage| !live || verbose() || !stage.internal)
+        else {
             return;
         };
         let interval = if live {
@@ -309,17 +461,24 @@ pub fn heartbeat(now: Instant, transfer: Option<(u64, u64)>, prompt: bool) {
         let duration = now.duration_since(stage.start);
         let elapsed = elapsed(duration);
         if live {
-            let spinner = ["|", "/", "-", "\\"][(duration.as_millis() / 100 % 4) as usize];
-            let mut text = format!("{spinner} {elapsed} ");
+            let frames: &[char] = if DISPLAY.get().unicode {
+                &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+            } else {
+                &['|', '/', '-', '\\']
+            };
+            let spinner = frames[((duration.as_millis() / 100) % frames.len() as u128) as usize];
+            let mut text = format!(" {elapsed} ");
             if let Some((done, total)) = transfer {
                 text.push_str(&format!("{} {done}/{total} B ", bar(done, total)));
+            } else if let Some((built, running)) = builds {
+                text.push_str(&format!("{built} built, {running} building | "));
             } else if let Some((done, total)) = hosts {
                 text.push_str(&format!(
                     "{} {done}/{total} hosts ",
                     bar(done as u64, total as u64)
                 ));
             }
-            // Only ASCII on the transient line, so clipping is exact even for wide host/path text.
+            // Clip the ASCII body before attaching the single-column spinner and styling.
             let label = rendered_line(format_args!("{}", stage.label));
             text.extend(
                 label
@@ -331,7 +490,12 @@ pub fn heartbeat(now: Instant, transfer: Option<(u64, u64)>, prompt: bool) {
                 clear();
                 return;
             };
-            text.truncate(width - 1);
+            text.truncate(width - 2);
+            let text = styled(
+                &format!("{spinner}{text}"),
+                Style::Active,
+                DISPLAY.get().stderr_color,
+            );
             progress_line(&format!("\r\x1b[2K{text}"), true);
             DRAWN.set(true);
         } else {
@@ -440,11 +604,11 @@ mod tests {
     #[test]
     fn waiting_is_periodic_and_scoped() {
         configure(Level::Normal);
-        let _ = operation("fixture", || {
+        let _ = operation("Checked", "fixture", || {
             let start = ACTIVE.with_borrow(|s| s[0].start);
-            heartbeat(start + Duration::from_secs(19), None, false);
+            heartbeat(start + Duration::from_secs(19), None, None, false);
             assert_eq!(ACTIVE.with_borrow(|s| s[0].last), start);
-            heartbeat(start + Duration::from_secs(20), None, false);
+            heartbeat(start + Duration::from_secs(20), None, None, false);
             assert_eq!(
                 ACTIVE.with_borrow(|s| s[0].last),
                 start + Duration::from_secs(20)
@@ -466,8 +630,8 @@ mod tests {
         const PROBE: &str = "NIXOS_UPDATE_TEST_FULL_PROGRESS_PIPE";
         if std::env::var_os(PROBE).is_some() {
             configure(Level::Normal);
-            let stage = begin("probe");
-            heartbeat(Instant::now() + Duration::from_secs(21), None, false);
+            let stage = begin("Checked", "probe");
+            heartbeat(Instant::now() + Duration::from_secs(21), None, None, false);
             stage.done();
             return;
         }

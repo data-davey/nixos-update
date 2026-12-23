@@ -204,6 +204,8 @@ struct NixActivity {
     line: Vec<u8>,
     oversized: bool,
     unparsed_record: bool,
+    worker: Option<u64>,
+    builds: Option<(u64, u64)>,
     transfer: Option<u64>,
     bytes: Option<(u64, u64)>,
 }
@@ -248,6 +250,18 @@ impl NixActivity {
                         retain(diagnostics, message.as_bytes());
                     }
                 }
+                // actBuilds (104) reports worker counters. Goals enter and leave the
+                // plan during evaluation, so expected is not a fixed denominator.
+                (Some("start"), Some(104)) if self.worker.is_none() => {
+                    self.worker = id;
+                }
+                (Some("result"), Some(105)) if id.is_some() && id == self.worker => {
+                    self.builds = build_counts(&record["fields"]);
+                }
+                (Some("stop"), _) if id.is_some() && id == self.worker => {
+                    self.worker = None;
+                    self.builds = None;
+                }
                 (Some("start"), Some(101)) if self.transfer.is_none() => {
                     self.transfer = id;
                 }
@@ -260,10 +274,13 @@ impl NixActivity {
                 }
                 (Some("start" | "result" | "stop"), _) if id.is_some() && id != self.transfer => {}
                 _ => {
+                    self.builds = None;
                     self.bytes = None;
                 }
             }
         } else {
+            self.worker = None;
+            self.builds = None;
             self.transfer = None;
             self.bytes = None;
             if self.line.starts_with(b"@nix ") {
@@ -277,6 +294,14 @@ impl NixActivity {
         self.line.clear();
         self.oversized = false;
     }
+}
+fn build_counts(fields: &serde_json::Value) -> Option<(u64, u64)> {
+    let [done, expected, running, failed] = fields.as_array()?.as_slice() else {
+        return None;
+    };
+    let (done, expected, running) = (done.as_u64()?, expected.as_u64()?, running.as_u64()?);
+    (failed.as_u64()? == 0 && done.checked_add(running)? <= expected && (done > 0 || running > 0))
+        .then_some((done, running))
 }
 fn transfer_progress(fields: &serde_json::Value) -> Option<(u64, u64)> {
     let [done, expected, running, failed] = fields.as_array()?.as_slice() else {
@@ -389,12 +414,11 @@ impl SystemRunner {
         let mut cancellation = None;
         let mut exited = None;
         loop {
+            let snapshot = activity.as_ref().filter(|a| a.line.is_empty());
             crate::progress::heartbeat(
                 Instant::now(),
-                activity
-                    .as_ref()
-                    .filter(|a| a.line.is_empty())
-                    .and_then(|a| a.bytes),
+                snapshot.and_then(|a| a.bytes),
+                snapshot.and_then(|a| a.builds),
                 prompt,
             );
             let stdout_open = stdout.drain(&mut None).map_err(monitor_error)?;
@@ -490,6 +514,40 @@ mod tests {
                 stderr: vec![],
             })
         }
+    }
+
+    #[test]
+    fn worker_counts_follow_the_worker_id_and_accept_a_changing_plan() {
+        let mut activity = NixActivity::default();
+        let mut diagnostics = Vec::new();
+        for (json, counts) in [
+            (r#"{"action":"start","type":104,"id":1}"#, None),
+            (
+                r#"{"action":"result","type":105,"id":9,"fields":[1,2,1,0]}"#,
+                None,
+            ),
+            (
+                r#"{"action":"result","type":105,"id":1,"fields":[1,2,1,0]}"#,
+                Some((1, 1)),
+            ),
+            (
+                r#"{"action":"result","type":105,"id":1,"fields":[2,12,3,0]}"#,
+                Some((2, 3)),
+            ),
+            (
+                r#"{"action":"result","type":105,"id":1,"fields":[4,1,3,0]}"#,
+                None,
+            ),
+            (r#"{"action":"stop","id":1}"#, None),
+            (
+                r#"{"action":"result","type":105,"id":1,"fields":[3,8,2,0]}"#,
+                None,
+            ),
+        ] {
+            activity.feed(format!("@nix {json}\n").as_bytes(), &mut diagnostics);
+            assert_eq!(activity.builds, counts);
+        }
+        assert!(diagnostics.is_empty());
     }
 
     #[test]

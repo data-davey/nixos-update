@@ -77,7 +77,7 @@ pub fn revalidate<R: CommandRunner>(
     expected_lock_hash: &str,
     lock_may_be_modified: bool,
 ) -> Result<(), RevalidationError> {
-    crate::progress::operation("Verify repository concurrency", || {
+    crate::progress::internal("Verified", "Verify repository concurrency", || {
         verify_git_directory(runner, root)?;
         let head = git_text(runner, root, ["rev-parse", "HEAD"])?;
         let branch = current_branch(runner, root)?;
@@ -154,7 +154,7 @@ fn preflight_clean<R: CommandRunner>(
     require_upstream: bool,
     allow_transport_env: bool,
 ) -> Result<GitState, PreflightError> {
-    crate::progress::operation("Repository preflight", || {
+    crate::progress::operation("Checked", "Repository preflight", || {
         let root = fs::canonicalize(flake).map_err(|source| PreflightError::Path {
             path: flake.to_path_buf(),
             source,
@@ -229,7 +229,7 @@ pub fn preflight_resume<R: CommandRunner>(
     flake: &Path,
     journal: &Journal,
 ) -> Result<GitState, PreflightError> {
-    crate::progress::operation("Recovery preflight", || {
+    crate::progress::operation("Checked", "Recovery preflight", || {
         let root = fs::canonicalize(flake).map_err(|source| PreflightError::Path {
             path: flake.to_path_buf(),
             source,

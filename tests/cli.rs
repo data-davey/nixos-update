@@ -265,7 +265,13 @@ exit "$FIXTURE_EXIT"
     );
     assert!(cached.status.success());
     assert!(String::from_utf8_lossy(&cached.stdout).contains("Inputs: no changes"));
-    let messages = String::from_utf8_lossy(&cached.stderr);
+    let compact = String::from_utf8_lossy(&cached.stderr);
+    assert!(compact.contains("nixos-update") && compact.contains("branch main"));
+    assert!(!compact.contains("Verify repository concurrency"));
+    assert!(!compact.contains("Detect input changes"));
+    assert!(!compact.contains("Candidate lock SHA-256"));
+    let detailed = resolve(&["--verbose", "--check"], "", "0");
+    let messages = String::from_utf8_lossy(&detailed.stderr);
     assert!(
         messages.find("Resolve flake inputs...").unwrap()
             < messages.find("Detect input changes completed").unwrap()
@@ -643,16 +649,17 @@ esac
     );
     assert!(String::from_utf8_lossy(&built.stdout).contains("Build-only: verified db.prod, web."));
     let progress = String::from_utf8_lossy(&built.stderr);
-    assert!(
-        progress
-            .find("[1/2] Build candidate system db.prod completed")
-            .unwrap()
-            < progress
-                .find("[2/2] Build candidate system web...")
-                .unwrap()
-    );
-    assert!(progress.contains("NixOS unavailable | configured kernel unavailable"));
+    assert!(!progress.contains("Verify repository concurrency"));
+    assert!(!progress.contains("configured kernel unavailable"));
+    assert!(!progress.contains("Candidate lock SHA-256"));
     assert!(!progress.contains('\x1b'));
+    let stdout = String::from_utf8_lossy(&built.stdout);
+    assert!(
+        stdout.find("Build: verified db.prod").unwrap()
+            < stdout.find("Build: verified web").unwrap()
+    );
+    assert!(!stdout.contains("changed locked."));
+    assert!(!stdout.contains("fixture-system"));
     for (scenario, host, code) in [
         ("terminal", "db.prod", 0),
         ("terminal", "missing-builder", 5),

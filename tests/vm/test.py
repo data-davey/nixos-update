@@ -18,11 +18,11 @@ def test_build_only():
         PROFILE_BEFORE=$(readlink /nix/var/nix/profiles/system)
 
         HOSTS=$(su - updater -c 'nixos-update --flake /home/updater/target --list-hosts')
-        su - updater -c 'nixos-update --flake /home/updater/target --list-hosts' 2>&1 \
+        su - updater -c 'nixos-update --verbose --flake /home/updater/target --list-hosts' 2>&1 \
           | grep -F 'Discover configurations completed'
         test "$HOSTS" = "$(printf 'vm\nvm.peer\n')"
         su - updater -c \
-          'nixos-update --flake /home/updater/target --build-only --all-hosts --input test-input' \
+          'nixos-update --verbose --flake /home/updater/target --build-only --all-hosts --input test-input' \
           2>/tmp/build-progress | grep -Fx 'Build-only: verified vm, vm.peer.'
         grep -F '[2/2] Build candidate system vm.peer completed' /tmp/build-progress
         grep -E 'Validated vm.peer: .+ \| NixOS [0-9]+.*configured kernel [0-9]+' /tmp/build-progress
@@ -268,8 +268,8 @@ def test_publish_recovery():
         grep -F "\"commit\": \"$COMMIT\"" "$JOURNAL"
 
         su - updater -c 'nixos-update --resume --flake /home/updater/target' > /tmp/resumed-publish
-        grep -F 'Clean revision build: verified vm (' /tmp/resumed-publish
-        grep -F 'Clean revision build: verified vm.peer (' /tmp/resumed-publish
+        grep -F 'Clean revision build: verified vm' /tmp/resumed-publish
+        grep -F 'Clean revision build: verified vm.peer' /tmp/resumed-publish
         grep -F "Validated $COMMIT and pushed to" /tmp/resumed-publish
         if grep -Eq 'Candidate build:|Activation:' /tmp/resumed-publish; then
             exit 1

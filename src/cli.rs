@@ -20,7 +20,7 @@ pub struct Cli {
     /// Colour policy for workflow output (NO_COLOR disables automatic colour)
     #[arg(long, value_enum, default_value_t = Color::Auto)]
     pub color: Color,
-    /// Show full closure paths and verified transaction phases on stderr
+    /// Show internal steps, changed lock fields, full closure paths and transaction phases
     #[arg(short, long, conflicts_with = "quiet")]
     pub verbose: bool,
     /// Suppress progress while retaining mode results, errors and recovery instructions
