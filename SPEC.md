@@ -52,7 +52,7 @@ Exit codes: 0 success (including no changes), 2 invalid arguments/configuration,
 
 Use the installed Nix CLI to update inputs into a candidate lock without replacing the live lock. Run `nix flake update --output-lock-file PATH` in the verified private checkout, passing positional input names for selective updates. Parse original and candidate JSON and compare semantic content, not only timestamps or short revisions. Include additions/removals and changes to rev, narHash, and other locked attributes, including transitive inputs. Resolve graph edges/follows correctly; use node IDs where human-friendly names cannot be determined. Never assume every input has a Git revision.
 
-Display old/new revision abbreviations where applicable. If unchanged, exit successfully with no rebuild, commit or push (unless resuming an existing transaction). --check and --dry-run stop here; remove temporary files. --dry-run additionally prints the intended phases and target configuration.
+Display old/new revision abbreviations where applicable. If unchanged, local updates still evaluate the selected host and reconcile a differing deployed closure. Preserve the lock and existing HEAD for configuration-only activation. Other input-oriented modes finish here. --check and --dry-run stop here; remove temporary files. --dry-run additionally prints the intended phases and target configuration.
 
 ### 4.2 Build and activate
 
@@ -66,7 +66,7 @@ Immediately before activation, verify the original boot, generation/profile and 
 
 ### 4.3 Commit
 
-After successful activation and verification, check that HEAD is unchanged, no unrelated changes exist, and the lock still matches the candidate. Unless --no-commit, commit only `flake.lock`, using a message such as `chore(nix): update flake inputs` with a concise input change summary in the body. Respect Git hooks, signing and identity settings. Verify the commit by immutable ID, with exactly the original HEAD as its sole parent and only the expected lock tree entry and bytes changed. Revalidate branch, index, live lock, working tree and system after hooks. If hooks modify state, stop and report. Do not amend or rewrite history.
+After successful activation and verification, check that HEAD is unchanged, no unrelated changes exist, and the lock still matches the candidate. When the lock changed and --no-commit was omitted, commit only `flake.lock`, using a message such as `chore(nix): update flake inputs` with a concise input change summary in the body. Respect Git hooks, signing and identity settings. Verify the commit by immutable ID, with exactly the original HEAD as its sole parent and only the expected lock tree entry and bytes changed. Revalidate branch, index, live lock, working tree and system after hooks. If hooks modify state, stop and report. Do not amend or rewrite history.
 
 With --no-commit, leave the updated lock deliberately uncommitted and report that Git does not represent the activated configuration. By default (or with --no-push), report that the commit exists locally but was not pushed.
 
@@ -103,7 +103,7 @@ The entry point routes CLI modes. The Git and Nix modules prepare and verify sou
 
 ## 7. User-facing output
 
-Discovery prints committed host names, one per line. Build-only and publish report the hosts they verified. An unchanged-input result ends the update without claiming host validation. After a mutation, report the last verified effect and any retained state that requires inspection. Publish reports candidate builds separately from clean-revision builds.
+Discovery prints committed host names, one per line. Build-only and publish report the hosts they verified. An unchanged-input result ends build-only and publication without claiming host validation. A local update compares the desired and deployed closures. After a mutation, report the last verified effect and any retained state that requires inspection. Publish reports candidate builds separately from clean-revision builds.
 
 ## 8. Testing and acceptance criteria
 

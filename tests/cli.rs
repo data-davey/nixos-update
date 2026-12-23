@@ -825,7 +825,7 @@ fn push_preflight_uses_the_exact_configured_path() {
             .env("XDG_STATE_HOME", &state)
             .arg("--flake")
             .arg(&repo)
-            .arg("--push")
+            .args(["--publish", "--all-hosts", "--push"])
             .output()
             .unwrap()
     };
@@ -905,7 +905,7 @@ fn push_preflight_uses_the_exact_configured_path() {
         .env("FIXTURE_RECEIVER", configured)
         .arg("--flake")
         .arg(&repo)
-        .arg("--push")
+        .args(["--publish", "--all-hosts", "--push"])
         .output()
         .unwrap();
     assert!(

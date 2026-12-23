@@ -19,6 +19,8 @@ Use `--resume` with the recorded checkout and the original updater account
 and state directory. Completed or aborted records are moved to
 `retired-<transaction-id>` under the same state root.
 
+For a configuration-only transaction, `Built` resumes at activation using the rooted closure. `Activated` resumes at verification of the existing checkout and any requested upstream check. The journal retains identical lock backups and the original lock inode stays in place. An interruption at `ActivationStarted` still requires manual inspection. For a lock-only update, resume verifies the recorded deployment before finishing the lock commit.
+
 An interrupted switch or commit can have side effects even when the
 journal lacks a successful result. During publication, a durable
 `Committed` record lets resume start clean revision validation without

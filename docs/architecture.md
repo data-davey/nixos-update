@@ -45,11 +45,14 @@ does not automatically reconcile the lock file or Git history.
 flowchart TD
     A[Validate configuration and Git state] --> B[Resolve new inputs privately]
     B --> C{Inputs changed?}
-    C -- No --> D[Exit without an update]
+    C -- No, local update --> N[Evaluate selected host toplevel output path]
+    N -- Already deployed --> D[Report current deployment]
+    N -- Different --> O[Build, root, switch and verify existing revision]
+    C -- No, other modes --> P[Report input result]
     C -- Yes --> E[Build and verify selected candidate outputs]
     E --> F{Mode}
     F -- Build-only --> G[Report verified hosts]
-    F -- Local update --> H[Install lock and switch local system]
+    F -- Local update --> H[Install lock and switch if closure differs]
     H --> I[Verify activation]
     I --> J[Commit lock by default]
     F -- Publish --> K[Install and commit lock]
@@ -57,6 +60,15 @@ flowchart TD
     J --> M[Push if requested]
     L --> M
 ```
+
+Local updates evaluate `nixosConfigurations.<host>.config.system.build.toplevel.outPath`
+in the same private Git source and with the same locked evaluation options used
+for the build. Host names containing dots select a single attribute. If both
+deployment links already resolve to that output and the lock is unchanged,
+the updater finishes before creating a journal. When only the lock changes,
+it pins the existing store output and journals the lock exchange and Git
+operations. Its deployment receipt records the existing system and has no
+switch exit status.
 
 During a normal update, the tool maintains a private transaction journal
 and checks for unexpected changes to the repository and system. It
