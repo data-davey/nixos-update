@@ -278,16 +278,17 @@ pub fn preflight_resume<R: CommandRunner>(
             journal.phase
         };
         use crate::transaction::Phase;
-        let original_head_required = matches!(
-            phase,
-            Phase::Prepared
-                | Phase::LockInstallStarted
-                | Phase::LockInstalled
-                | Phase::BuildStarted
-                | Phase::Built
-                | Phase::Aborted
-                | Phase::RestoreStarted
-        );
+        let original_head_required = journal.configuration_only()
+            || matches!(
+                phase,
+                Phase::Prepared
+                    | Phase::LockInstallStarted
+                    | Phase::LockInstalled
+                    | Phase::BuildStarted
+                    | Phase::Built
+                    | Phase::Aborted
+                    | Phase::RestoreStarted
+            );
         let lock_is_original = lock_hash == journal.original_lock_hash;
         let lock_is_candidate = lock_hash == journal.candidate_lock_hash;
         let valid_lock_for_phase = match phase {

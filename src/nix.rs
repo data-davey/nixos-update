@@ -141,7 +141,7 @@ impl PreparedSource {
     ) -> Result<PathBuf, BuildError> {
         let spec = build_spec(&self.revision_ref(), &self.path, host, gc_root)
             .map_err(BuildError::InvalidHost)?;
-        parse_build_output(&execute_build(runner, &spec)?)
+        build_output(runner, &spec)
     }
 
     fn revision_ref(&self) -> String {
@@ -232,7 +232,8 @@ pub fn resolve<R: CommandRunner>(
     crate::progress::operation("Resolve flake inputs", || {
         let flake = &source.path;
         let physical_lock = flake.join("flake.lock");
-        let original = LockGraph::read(&physical_lock)?;
+        let original_bytes = fs::read(&physical_lock)?;
+        let original = LockGraph::parse(&original_bytes)?;
         original.validate_snapshot_inputs()?;
         for name in input_names {
             if !original.has_selector(name) {
@@ -259,7 +260,7 @@ pub fn resolve<R: CommandRunner>(
                 stderr: resolution_diagnostics(&output.stderr),
             });
         }
-        let lock = fs::read(&candidate_path)?;
+        let mut lock = fs::read(&candidate_path)?;
         let detection = crate::progress::begin("Detect input changes");
         let graph = LockGraph::parse(&lock)?;
         graph.validate_snapshot_inputs()?;
@@ -270,6 +271,8 @@ pub fn resolve<R: CommandRunner>(
             // the baseline before replacing the lock in the source used for builds.
             source.verify(runner, false)?;
             fs::write(&physical_lock, &lock)?;
+        } else {
+            lock = original_bytes;
         }
         Ok(Candidate {
             changes,
@@ -374,18 +377,42 @@ pub fn materialize_revision<R: CommandRunner>(
     Ok(source)
 }
 
+fn toplevel(flake_ref: &str, host: &str) -> Result<String, String> {
+    if !valid_host_name(host) {
+        return Err(format!("{host:?}"));
+    }
+    let host_attr = serde_json::to_string(host).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{flake_ref}#.nixosConfigurations.{host_attr}.config.system.build.toplevel"
+    ))
+}
+
+pub fn desired_closure<R: CommandRunner>(
+    runner: &R,
+    candidate: &Candidate,
+    host: &str,
+) -> Result<PathBuf, BuildError> {
+    let source = &candidate.source;
+    source.verify(runner, true).map_err(BuildError::Source)?;
+    candidate.check_lock().map_err(BuildError::Source)?;
+    let target = toplevel(&git_flake_ref(&source.path), host).map_err(BuildError::InvalidHost)?;
+    let spec = CommandSpec::new("nix")
+        .args(["eval", "--raw"])
+        .args(LOCKED_EVALUATION)
+        .args([format!("{target}.outPath")])
+        .cwd(&source.path);
+    let stdout = execute_build(runner, &spec)?;
+    candidate.check_lock().map_err(BuildError::Source)?;
+    parse_build_output(&stdout)
+}
+
 fn build_spec(
     flake_ref: &str,
     flake: &Path,
     host: &str,
     root: &Path,
 ) -> Result<CommandSpec, String> {
-    if !valid_host_name(host) {
-        return Err(format!("{host:?}"));
-    }
-    let host_attr = serde_json::to_string(host).map_err(|e| e.to_string())?;
-    let installable =
-        format!("{flake_ref}#.nixosConfigurations.{host_attr}.config.system.build.toplevel");
+    let installable = toplevel(flake_ref, host)?;
     Ok(CommandSpec::new("nix")
         .args(["build", "--print-out-paths"])
         .args(LOCKED_EVALUATION)
@@ -411,6 +438,13 @@ pub fn build_candidate<R: CommandRunner>(
     let stdout = execute_build(runner, &spec)?;
     candidate.check_lock().map_err(BuildError::Source)?;
     parse_build_output(&stdout)
+}
+
+pub fn build_output<R: CommandRunner>(
+    runner: &R,
+    spec: &CommandSpec,
+) -> Result<PathBuf, BuildError> {
+    parse_build_output(&execute_build(runner, spec)?)
 }
 
 fn execute_build<R: CommandRunner>(runner: &R, spec: &CommandSpec) -> Result<Vec<u8>, BuildError> {
@@ -768,9 +802,12 @@ mod tests {
 
         let first_root = candidate.build_root(0);
         let second_root = candidate.build_root(1);
+        let desired = desired_closure(&local_nix, &candidate, "db.prod").unwrap();
+        assert!(!desired.exists());
         let first = build_candidate(&local_nix, &candidate, "added", &first_root).unwrap();
         let second = build_candidate(&local_nix, &candidate, "db.prod", &second_root).unwrap();
         assert!(second.to_string_lossy().ends_with("-selected-system"));
+        assert_eq!(desired, second);
         assert_eq!(first, second);
         assert!(is_rooted_system_closure(&first, &first_root));
         assert!(is_rooted_system_closure(&second, &second_root));

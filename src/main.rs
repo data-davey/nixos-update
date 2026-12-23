@@ -278,28 +278,7 @@ fn run(cli: Cli) -> i32 {
     }
     if candidate.changes.is_empty() {
         println!("Inputs: no changes");
-        if cli.mode() == cli::Mode::Update && progress::visible() {
-            let paths = workflow::SystemPaths::default();
-            let system = workflow::read_system(&paths);
-            identity::current(
-                &system,
-                cli.hosts
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("local host (no build selected)"),
-                &baseline.head,
-                &paths.system_profile,
-            );
-        }
         let skipped = match cli.mode() {
-            cli::Mode::Update if cli.no_commit => "Build and activation skipped",
-            cli::Mode::Update => {
-                if cli.pushes() {
-                    "Build, activation, commit and push skipped"
-                } else {
-                    "Build, activation and commit skipped"
-                }
-            }
             cli::Mode::Publish => {
                 if cli.pushes() {
                     "Candidate builds, commit, revision validation and push skipped"
@@ -313,7 +292,9 @@ fn run(cli: Cli) -> i32 {
         if !skipped.is_empty() {
             progress::line(format_args!("{skipped}"));
         }
-        return 0;
+        if cli.mode() != cli::Mode::Update {
+            return 0;
+        }
     }
     progress::line(format_args!(
         "Candidate lock SHA-256: {}",
@@ -328,7 +309,9 @@ fn run(cli: Cli) -> i32 {
             return 3;
         }
     }
-    if progress::visible() || matches!(cli.mode(), cli::Mode::Check | cli::Mode::DryRun) {
+    if !candidate.changes.is_empty()
+        && (progress::visible() || matches!(cli.mode(), cli::Mode::Check | cli::Mode::DryRun))
+    {
         println!("Input changes:");
         for change in &candidate.changes {
             println!("  {}", change.summary());

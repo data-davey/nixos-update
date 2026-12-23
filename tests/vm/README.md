@@ -99,7 +99,8 @@ NixOS installations.
 | Recover from interruption after build | Resume the built transaction, verify activation and push, and check the first updated marker. |
 | Publish a second upstream update | Commit and publish a distinct marker for the next transaction. |
 | Recover from interruption after activation | Resume without reporting another build or activation; verify the active closure remains unchanged and the second marker is present. |
-| No pending updates | A repeat invocation reports `Inputs: no changes`. |
+| Committed configuration and rollback | Interrupt a configuration-only update at `Built`, resume with the existing pushed HEAD, verify the deployed marker and both links, then roll back and reconcile again. |
+| Unaffected local output | Documentation and peer-only commits preserve the local generation. An input-only change with the same selected output commits the new lock without switching. |
 | Recover publication after its local commit | Interrupt `--publish --all-hosts --push` before clean-revision validation. Resume validates both targets and pushes the existing commit while preserving the coordinator's current system and raw profile link. |
 
 The fixture bind-mounts separate `@` and `@home` subvolumes of a disposable

@@ -156,13 +156,71 @@ def test_recovery(phase):
     )
 
 
-def test_no_changes():
+def test_configuration_reconciliation():
     machine.succeed(r"""
-        set -eux
+        set -eu
+        cd /home/updater/target
+        git_target() { runuser -u updater -- git "$@"; }
+        update() { su - updater -c 'nixos-update --flake /home/updater/target --host vm --push'; }
+        profile=/nix/var/nix/profiles/system
+        journal=/home/updater/.local/state/nixos-update/active/transaction.json
+        previous=$(readlink -f /run/current-system)
+        generation=$(readlink "$profile")
+        lock=$(stat -c '%d:%i' flake.lock)
+        before=$(sha256sum flake.lock)
 
-        su - updater -c \
-          'nixos-update --flake /home/updater/target --host vm' \
-          | grep -Fx 'Inputs: no changes'
+        # A documentation commit and a peer-only configuration change.
+        runuser -u updater -- touch README
+        git_target add README
+        git_target commit -qm documentation
+        git_target push
+        update | grep -F 'already deployed'
+        test "$(readlink "$profile")" = "$generation"
+        runuser -u updater -- sed -i 's/= self.nixosConfigurations.vm;/= self.nixosConfigurations.vm.extendModules { modules = [{ environment.etc.peer.text = "peer"; }]; };/' flake.nix
+        git_target commit -qam peer
+        git_target push
+        update | grep -F 'already deployed'
+        test "$(readlink "$profile")" = "$generation"
+
+        # Only the committed module changes. Interrupt after the rooted build.
+        runuser -u updater -- sed -i 's/\.text = marker;/.text = "configured " + marker;/' target-configuration.nix
+        git_target commit -qam configuration
+        git_target push
+        head=$(git_target rev-parse HEAD)
+        if su - updater -c 'exec env PATH=/home/updater/interrupt-bin:$PATH NIXOS_UPDATE_VM_INTERRUPT_PHASE=built nixos-update --flake /home/updater/target --host vm --push'; then
+            exit 1
+        else
+            test "$?" -eq 137
+        fi
+        grep -F '"operation": "configuration_only"' "$journal"
+        test "$(readlink -f /run/current-system)" = "$previous"
+        su - updater -c 'nixos-update --resume --flake /home/updater/target'
+        desired=$(readlink -f /run/current-system)
+        test "$desired" != "$previous"
+        test "$(cat /etc/nixos-update-marker)" = 'configured resumed generation marker'
+        test "$(readlink -f "$profile")" = "$desired"
+        test ! -e "$journal"
+        test "$(git_target rev-parse HEAD)" = "$head"
+        test "$(git_target rev-parse origin/main)" = "$head"
+        test "$(stat -c '%d:%i' flake.lock)" = "$lock"
+        test "$(sha256sum flake.lock)" = "$before"
+
+        # Reconciliation after rollback, followed by a true no-op.
+        nixos-rebuild switch --store-path "$previous"
+        update
+        test "$(readlink -f "$profile")" = "$desired"
+        test "$(readlink -f /run/current-system)" = "$desired"
+        generation=$(readlink "$profile")
+        update | grep -F 'already deployed'
+        test "$(readlink "$profile")" = "$generation"
+
+        # A new dependency revision with the same marker changes only the lock.
+        runuser -u updater -- git -C /home/updater/input-work commit --allow-empty -qm metadata
+        runuser -u updater -- git -C /home/updater/input-work push origin main
+        update
+        test "$(git_target rev-parse HEAD^)" = "$head"
+        test "$(git_target diff-tree --no-commit-id --name-only -r HEAD)" = flake.lock
+        test "$(readlink "$profile")" = "$generation"
     """)
 
 
@@ -244,13 +302,21 @@ with subtest("Recover from interruption after build"):
     test_recovery("built")
 
 with subtest("Publish a second upstream update"):
+    machine.succeed(r"""
+        set -eu
+        cd /home/updater/target
+        runuser -u updater -- sed -i '/boot.loader.grub.enable/a\  environment.etc.combined.text = "combined";' target-configuration.nix
+        runuser -u updater -- git commit -qam combined
+        runuser -u updater -- git push
+    """)
     advance_input("resumed generation marker")
 
 with subtest("Recover from interruption after activation"):
     test_recovery("activated")
+    machine.succeed('test "$(cat /etc/combined)" = combined')
 
-with subtest("No pending updates"):
-    test_no_changes()
+with subtest("Reconcile the selected deployment independently of lock changes"):
+    test_configuration_reconciliation()
 
 with subtest("Recover publication after its local commit"):
     advance_input("publication marker")

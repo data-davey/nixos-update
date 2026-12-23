@@ -62,7 +62,7 @@ When ready, update the system:
 nixos-update
 ```
 
-This builds the candidate, activates the exact built closure, verifies activation and commits the updated lock locally. It does not push unless requested:
+The updater evaluates the selected host and compares its desired system with the running system and system profile. A committed Home Manager or NixOS module change can therefore trigger activation with the existing lock. If the desired closure is already deployed, the updater skips the switch. It commits only a changed lock. To request upstream verification and delivery, run:
 
 ```sh
 nixos-update --push
@@ -112,8 +112,7 @@ Choose at most one of `--check`, `--dry-run`, `--list-hosts`, `--build-only`,
 `--publish`, `--resume`, and `--retire`. Git options apply only to update or publication; use `--no-commit` only with local activation.
 `--push` conflicts with `--no-commit` and `--no-push`.
 `--host` is unavailable with `--check`, `--list-hosts`, `--resume`, and `--retire`.
-`--input` is unavailable with `--list-hosts`, `--resume`, and `--retire`. Verbose and quiet are mutually exclusive. A valid run with no input changes exits
-successfully without building, activating, committing, or pushing. A
+`--input` is unavailable with `--list-hosts`, `--resume`, and `--retire`. Verbose and quiet are mutually exclusive. With unchanged inputs, check, dry-run, build-only and publication finish after input resolution. A normal update still checks the selected deployment. A
 successful `--check` also exits zero when changes are available. Preview
 and check can fetch input metadata and write to Nix caches.
 

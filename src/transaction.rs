@@ -82,6 +82,8 @@ pub struct LockExchange {
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     ActivateLocal,
+    ConfigurationOnly,
+    UpdateLockOnly,
     Publish(PublishEvidence),
 }
 
@@ -172,6 +174,14 @@ impl Journal {
             Phase::Committed | Phase::RevisionValidated | Phase::PushStarted | Phase::Pushed
         ) && !self.push_quiescence_unknown()
             && self.publish().is_none_or(|p| p.revision.is_some())
+    }
+
+    pub fn lock_only(&self) -> bool {
+        self.operation == Some(Operation::UpdateLockOnly)
+    }
+
+    pub fn configuration_only(&self) -> bool {
+        self.operation == Some(Operation::ConfigurationOnly)
     }
 
     pub fn checkout_staging(&self) -> bool {
@@ -569,7 +579,20 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
         || journal.original_lock_id.is_none()
         || !valid_digest(&journal.original_lock_hash)
         || !valid_digest(&journal.candidate_lock_hash)
-        || journal.original_lock_hash == journal.candidate_lock_hash
+        || (journal.original_lock_hash == journal.candidate_lock_hash)
+            != journal.configuration_only()
+        || journal.configuration_only()
+            && (journal.checkout_staging()
+                || !matches!(
+                    phase,
+                    Prepared
+                        | BuildStarted
+                        | Built
+                        | ActivationStarted
+                        | Activated
+                        | Completed
+                        | Aborted
+                ))
         || journal.transaction_id.is_empty()
         || !journal
             .transaction_id
@@ -604,7 +627,8 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
             | Completed
     );
     let built = phase == Built || installed;
-    let staged = installed || journal.checkout_staging() && phase == Built;
+    let staged = !journal.configuration_only()
+        && (installed || journal.checkout_staging() && phase == Built);
     let switched = matches!(
         phase,
         Activated | CommitStarted | Committed | PushStarted | Pushed | Completed
@@ -612,7 +636,7 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
     let committed = matches!(
         phase,
         Committed | RevisionValidationStarted | RevisionValidated | PushStarted | Pushed
-    ) || phase == Completed && !flags.no_commit;
+    ) || phase == Completed && !flags.no_commit && !journal.configuration_only();
     let pushed = phase == Pushed || phase == Completed && !flags.no_push;
     if (flags.no_commit && matches!(phase, CommitStarted | Committed))
         || committed != journal.commit.is_some()
@@ -621,7 +645,13 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
             .as_deref()
             .is_some_and(|id| !valid_commit_id(id) || id == journal.original_head)
         || pushed != journal.push_receipt.is_some()
-        || pushed && journal.push_receipt != journal.commit
+        || pushed
+            && journal.push_receipt.as_ref()
+                != (if journal.configuration_only() {
+                    Some(&journal.original_head)
+                } else {
+                    journal.commit.as_ref()
+                })
         || staged
             && !journal.exchange.as_ref().is_some_and(|exchange| {
                 journal.original_lock_id.as_ref() == Some(&exchange.original)
@@ -667,6 +697,10 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
     } else if matches!(phase, RevisionValidationStarted | RevisionValidated)
         || !crate::cli::valid_host_name(&journal.host)
         || !valid_system(&journal.original_system)
+        || journal.lock_only()
+            && (phase == ActivationStarted
+                || journal.switch_exit.is_some()
+                || built && journal.built_closure != journal.original_system.current_closure)
         || built
             && !journal
                 .built_closure
@@ -674,7 +708,10 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
                 .is_some_and(|path| path.is_absolute())
         || !built && phase != Aborted && journal.built_closure.is_some()
         || switched
-            && !(journal.switch_exit == Some(0)
+            && !((journal.switch_exit == Some(0)
+                || (journal.switch_exit.is_none()
+                    && journal.lock_only()
+                    && journal.activated_system.as_ref() == Some(&journal.original_system)))
                 && journal.activated_system.as_ref().is_some_and(|system| {
                     valid_system(system)
                         && system.boot_id == journal.original_system.boot_id
@@ -740,7 +777,11 @@ fn allowed(journal: &Journal, to: Phase) -> bool {
         | (PushStarted, Pushed)
         | (Pushed, Completed) => true,
         (LockInstalled, ActivationStarted) | (ActivationStarted, Activated) => !publish,
-        (Activated, Completed) => !publish && journal.flags.no_commit,
+        (Built, ActivationStarted) => journal.configuration_only(),
+        (LockInstalled, Activated) => journal.lock_only(),
+        (Activated, Completed) => {
+            !publish && (journal.flags.no_commit || journal.configuration_only())
+        }
         (Activated, CommitStarted) => !publish && !journal.flags.no_commit,
         (LockInstalled, CommitStarted)
         | (Committed, RevisionValidationStarted)

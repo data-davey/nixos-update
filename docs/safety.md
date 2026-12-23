@@ -57,6 +57,8 @@ before performing a real update.
 
 ## Safeguards and failure handling
 
+A configuration-only update holds both updater locks and verifies the original HEAD, index, clean worktree, lock bytes and inode across activation. It roots the selected closure before switching. With `--push`, the configured upstream must already point to the starting HEAD and is checked again before completion. An unrelated local commit ahead of the upstream still fails push preflight.
+
 Candidate builds precede installation of the live lock. Activation checks the switch result, boot identity and both system links. Publication validates selected outputs at the clean commit. Push is non-forced and bound to the configured destination. See [transaction evidence and verification](architecture.md#transaction-evidence-and-verification) for details.
 
 Use one updater account and state directory, and pause other writers
