@@ -215,6 +215,7 @@ fn run_transaction<R: CommandRunner>(
     let configuration_only = operation == Operation::ConfigurationOnly;
     let mut desired = None;
     let original_system = if let Some(paths) = system_paths {
+        crate::progress::section("System");
         let system =
             crate::progress::operation("Identify activated system", || checked_system(paths))
                 .map_err(WorkflowError::Preflight)?;
@@ -302,6 +303,7 @@ fn run_transaction<R: CommandRunner>(
         staging::probe_exchange(&directory).map_err(WorkflowError::Preflight)?;
     }
     preparation.done();
+    crate::progress::section("Build");
     tx.transition(Phase::BuildStarted)?;
     let build = if let Some(evidence) = tx.journal.publish() {
         let hosts = evidence.hosts.clone();
@@ -317,7 +319,8 @@ fn run_transaction<R: CommandRunner>(
                 // Pin the already registered output directly, without rebuilding the flake.
                 let spec = CommandSpec::new("nix")
                     .args(["build", "--print-out-paths", "--out-link"])
-                    .args([root.as_os_str(), desired.as_os_str()]);
+                    .args([root.as_os_str(), desired.as_os_str()])
+                    .with_build_activity();
                 nix::build_output(runner, &spec)
             } else {
                 nix::build_candidate(runner, candidate, host, &root)
@@ -346,8 +349,12 @@ fn run_transaction<R: CommandRunner>(
         Err(error) => {
             return match tx.abort() {
                 Ok(_) => {
-                    eprintln!(
-                        "Candidate build failed before installation. Original lock verified. No commit or push attempted."
+                    crate::progress::status(
+                        "Warning",
+                        crate::progress::Style::Warning,
+                        format_args!(
+                            "Candidate build failed before installation. Original lock verified. No commit or push attempted."
+                        ),
                     );
                     Err(error.into())
                 }
@@ -708,6 +715,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
                     hosts.len()
                 ),
                 || {
+                    crate::progress::hosts_verified(index, hosts.len());
                     build(host, &root).and_then(|closure| {
                         nix::verify_rooted_closure(self.runner, &closure, &root)?;
                         Ok(closure)
@@ -862,6 +870,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
     }
 
     fn activate(&mut self) -> Result<(), WorkflowError> {
+        crate::progress::section("Activation");
         crate::progress::operation("Activate and verify candidate system", || {
             let closure = self.verify_closure()?;
             if self.journal.configuration_only()
@@ -956,6 +965,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
     }
 
     fn commit_lock(&mut self, summary: &str) -> Result<(), WorkflowError> {
+        crate::progress::section("Git");
         crate::progress::operation("Create and verify Git commit", || {
             self.transition(Phase::CommitStarted)?;
             self.check_original(true)?;
@@ -1010,6 +1020,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_commit(&commit)?;
         self.verify_candidate_builds()?;
         self.transition(Phase::RevisionValidationStarted)?;
+        crate::progress::section("Publication");
         let stage = crate::progress::begin("Validate exact committed revision");
         let validation = (|| {
             let source = nix::materialize_revision(

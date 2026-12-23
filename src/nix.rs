@@ -339,6 +339,9 @@ pub fn verify_build_capabilities<R: CommandRunner>(runner: &R) -> Result<(), Bui
             .run(&CommandSpec::new("nix").args(["build", "--no-accept-flake-config", "--help"]))
             .map_err(|err| BuildError::Spawn(err.to_string()))?;
         let help = String::from_utf8_lossy(&result.stdout);
+        crate::progress::nix_log_capability(
+            help.contains("--log-format") && help.contains("internal-json"),
+        );
         for option in [
             "--out-link",
             "--print-out-paths",
@@ -418,6 +421,7 @@ fn build_spec(
         .args(LOCKED_EVALUATION)
         .args([std::ffi::OsStr::new("--out-link"), root.as_os_str()])
         .args([installable])
+        .with_build_activity()
         .cwd(flake))
 }
 

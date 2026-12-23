@@ -120,7 +120,7 @@ Push mode requires read and write access to the configured push destination and 
 
 ### Reading progress
 
-Timed operations and waiting notices appear on stderr; command results remain on stdout. Local updates report closure identities, NixOS versions, configured kernels and the running kernel where available. Use verbose output for additional transaction details. See [progress and system reporting](docs/architecture.md#progress-and-system-reporting).
+Interactive stderr shows live progress and elapsed time. Redirected stderr and CI retain static waiting notices every 20 seconds. Results remain on stdout. Use `--color auto|always|never` to control workflow colours. Local updates report closure identities, NixOS versions, configured kernels and the running kernel where available. Use verbose output for additional transaction details. See [progress and system reporting](docs/architecture.md#progress-and-system-reporting).
 
 ## Multiple hosts
 

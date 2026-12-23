@@ -439,6 +439,56 @@ exit 99
     assert_eq!(fs::read(repo.join("flake.lock")).unwrap(), LOCK.as_bytes());
 }
 
+// Capture a real terminal on stderr while leaving stdout piped, as in a
+// command substitution. Some Nix build sandboxes omit /dev/ptmx entirely.
+fn terminal_output(mut command: Command) -> Option<(std::process::Output, String)> {
+    use std::{io::Read, os::fd::FromRawFd};
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 88,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut master, mut slave) = (-1, -1);
+    if unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &size,
+        )
+    } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOENT | libc::ENODEV | libc::EACCES)
+        ) {
+            return None;
+        }
+        panic!("openpty: {error}");
+    }
+    for fd in [master, slave] {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    let mut master = unsafe { fs::File::from_raw_fd(master) };
+    command.stderr(unsafe { fs::File::from_raw_fd(slave) });
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Err(error) = master.read_to_end(&mut bytes) {
+            assert_eq!(error.raw_os_error(), Some(libc::EIO)); // Linux PTY hangup
+        }
+        String::from_utf8(bytes).unwrap()
+    });
+    let out = command.output().unwrap();
+    drop(command);
+    Some((out, reader.join().unwrap()))
+}
+
 #[test]
 fn discovers_committed_hosts_and_builds_one_frozen_candidate() {
     if rerun_unprivileged("discovers_committed_hosts_and_builds_one_frozen_candidate") {
@@ -478,7 +528,7 @@ LOCK
         ;;
     eval|build)
         if [ "$*" = '--no-accept-flake-config --help' ]; then
-            printf '%s\n' '--out-link --print-out-paths --no-update-lock-file --no-write-lock-file'
+            printf '%s\n' '--out-link --print-out-paths --no-update-lock-file --no-write-lock-file --log-format internal-json'
             exit 0
         fi
         case "$*" in
@@ -513,6 +563,16 @@ LOCK
             esac
             printf 'build %s\n' "$host" >> "$FIXTURE/calls"
             printf '%s\n' "$root" >> "$FIXTURE/roots"
+            if [ "$SCENARIO" = terminal ] || [ "$SCENARIO" = interrupt ]; then
+                case "$*" in *'--log-format internal-json'*)
+                    echo '@nix {"action":"start","type":101,"id":91}' >&2
+                    echo '@nix {"action":"result","type":105,"id":91,"fields":[17,25,0,0]}' >&2
+                    sleep 0.45
+                    if [ "$SCENARIO" = interrupt ]; then kill -TERM "$PPID"; sleep 0.2; fi
+                    echo '@nix {"action":"msg","msg":"ghp_fixture_secret"}' >&2
+                    ;;
+                esac
+            fi
             test "$host" != missing-builder
             if [ "$host" = web ]; then test -L "$(head -n 1 "$FIXTURE/roots")"; fi
             ln -s "$FIXTURE/fixture-system" "$root"
@@ -593,6 +653,36 @@ esac
     );
     assert!(progress.contains("NixOS unavailable | configured kernel unavailable"));
     assert!(!progress.contains('\x1b'));
+    for (scenario, host, code) in [
+        ("terminal", "db.prod", 0),
+        ("terminal", "missing-builder", 5),
+        ("interrupt", "db.prod", 5),
+    ] {
+        let mut command = commands.updater();
+        command
+            .env_remove("CI")
+            .env("TERM", "xterm")
+            .env("NO_COLOR", "1")
+            .env("XDG_STATE_HOME", &state)
+            .env("FIXTURE", &root)
+            .env("SCENARIO", scenario)
+            .arg("--flake")
+            .arg(&repo)
+            .args(["--build-only", "--host", host]);
+        if let Some((out, transcript)) = terminal_output(command) {
+            assert_eq!(out.status.code(), Some(code), "{transcript}");
+            assert!(transcript.contains("[======----] 17/25 B"), "{transcript}");
+            let (_, after_clear) = transcript.rsplit_once("\r\x1b[2K").unwrap();
+            assert!(after_clear.starts_with(' '), "{after_clear}");
+            assert!(after_clear.contains(if code == 0 { "Finished" } else { "Failed" }));
+            assert!(!transcript.contains("fixture_secret"));
+            assert!(!transcript.contains("\x1b[32m"));
+            assert!(!out.stdout.contains(&0x1b));
+            if host == "missing-builder" {
+                assert!(transcript.contains("diagnostics withheld"));
+            }
+        }
+    }
     let (all, all_calls) = cli(&["--build-only", "--all-hosts"], "available");
     assert!(all.status.success(), "{all:?}");
     assert_eq!(all_calls, calls);
@@ -630,6 +720,17 @@ esac
     let stdout = String::from_utf8_lossy(&unchanged.stdout);
     assert!(stdout.contains("Inputs: no changes"));
     assert!(!stdout.contains("Build-only: verified"));
+    assert!(
+        String::from_utf8_lossy(&unchanged.stderr).contains("Skipped Candidate builds skipped")
+    );
+    let (forced, _) = cli(
+        &["--color", "always", "--build-only", "--all-hosts"],
+        "unchanged",
+    );
+    assert!(forced.status.success());
+    assert!(forced.stderr.contains(&0x1b));
+    assert!(!forced.stderr.contains(&b'\r'));
+    assert!(String::from_utf8_lossy(&forced.stdout).contains("Unchanged"));
 }
 
 #[test]

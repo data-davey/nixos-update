@@ -2,13 +2,24 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Color {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(version, about = "Safely update a Git-managed NixOS flake")]
 #[command(
-    after_long_help = "By default, timed operations and 20-second waiting notices go to stderr as plain lines. Local updates compare activated and verified candidate closure identities and kernel releases before installation. After verification, kernel evidence determines the reboot message. Multi-host builds identify each selected configuration, and publication validates the exact Git commit. Remote runtime state and service health require separate verification. All output levels withhold raw command diagnostics."
+    after_long_help = "Interactive stderr shows live progress. Static output reports waiting operations every 20 seconds. Local updates compare activated and verified candidate closure identities and kernel releases before installation. After verification, kernel evidence determines the reboot message. Multi-host builds identify each selected configuration, and publication validates the exact Git commit. Remote runtime state and service health require separate verification. All output levels withhold raw command diagnostics."
 )]
 #[command(group(ArgGroup::new("mode").args(["check", "dry_run", "build_only", "list_hosts", "publish", "resume", "retire"]).multiple(false)))]
 pub struct Cli {
+    /// Colour policy for workflow output (NO_COLOR disables automatic colour)
+    #[arg(long, value_enum, default_value_t = Color::Auto)]
+    pub color: Color,
     /// Show full closure paths and verified transaction phases on stderr
     #[arg(short, long, conflicts_with = "quiet")]
     pub verbose: bool,

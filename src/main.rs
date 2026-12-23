@@ -5,6 +5,9 @@ macro_rules! println {
 macro_rules! eprintln {
     ($($arg:tt)*) => { crate::progress::result_line(std::io::stderr().lock(), format_args!($($arg)*)) }
 }
+macro_rules! error {
+    ($($arg:tt)*) => { crate::progress::status("Error", crate::progress::Style::Error, format_args!($($arg)*)) }
+}
 mod cli;
 mod command;
 mod git;
@@ -19,11 +22,13 @@ mod workflow;
 use clap::Parser;
 use cli::Cli;
 use command::{CommandRunner, CommandSpec, SystemRunner};
+use progress::Style;
 
 fn main() {
     let cli = Cli::parse();
+    progress::init(cli.color);
     if let Err(error) = command::install_process_supervision() {
-        eprintln!("cannot initialize process supervision: {error}");
+        error!("cannot initialize process supervision: {error}");
         std::process::exit(3);
     }
     let mode = cli.mode();
@@ -36,27 +41,33 @@ fn main() {
     });
     let start = std::time::Instant::now();
     let code = run(cli);
-    eprintln!(
-        "{mode:?} {} ({})",
-        if code == 0 { "completed" } else { "failed" },
-        progress::elapsed(start.elapsed())
+    let (label, style) = if code == 0 {
+        ("Finished", Style::Success)
+    } else {
+        ("Failed", Style::Error)
+    };
+    progress::status(
+        label,
+        style,
+        format_args!("{mode:?} ({})", progress::elapsed(start.elapsed())),
     );
     std::process::exit(code);
 }
 
 fn run(cli: Cli) -> i32 {
     if let Err(message) = cli.validate() {
-        eprintln!("configuration error: {message}");
+        error!("configuration error: {message}");
         return 2;
     }
     if is_root() {
-        eprintln!("nixos-update must run as an ordinary user");
+        error!("nixos-update must run as an ordinary user");
         return 3;
     }
+    progress::section("Preflight");
     let canonical_flake = match std::fs::canonicalize(&cli.flake) {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("preflight failed: cannot resolve flake directory: {error}");
+            error!("preflight failed: cannot resolve flake directory: {error}");
             return 3;
         }
     };
@@ -68,7 +79,7 @@ fn run(cli: Cli) -> i32 {
         match repository_lock::RepositoryLock::acquire_host(&canonical_flake) {
             Ok(lock) => Some(lock),
             Err(error) => {
-                eprintln!("host transaction lock: {error}");
+                error!("host transaction lock: {error}");
                 return 9;
             }
         }
@@ -78,7 +89,7 @@ fn run(cli: Cli) -> i32 {
     let _lock = match repository_lock::RepositoryLock::acquire(&canonical_flake) {
         Ok(lock) => lock,
         Err(error) => {
-            eprintln!("preflight failed: {error}");
+            error!("preflight failed: {error}");
             return 9;
         }
     };
@@ -87,7 +98,7 @@ fn run(cli: Cli) -> i32 {
         match repository_lock::transaction_dir(&canonical_flake) {
             Ok(path) => Some(path),
             Err(error) => {
-                eprintln!("transaction state: {error}");
+                error!("transaction state: {error}");
                 return 9;
             }
         }
@@ -99,7 +110,7 @@ fn run(cli: Cli) -> i32 {
             .as_ref()
             .expect("update has a transaction directory");
         if transaction::JournalStore::new(path).exists() {
-            eprintln!(
+            error!(
                 "A transaction is pending at {}. Use --resume to finish, or --retire after manual reconciliation, with the recorded checkout.",
                 path.display()
             );
@@ -107,6 +118,7 @@ fn run(cli: Cli) -> i32 {
         }
     }
     if cli.mode() == cli::Mode::Retire {
+        progress::section("Recovery");
         let store = transaction::JournalStore::new(transaction_directory.as_ref().unwrap());
         return match workflow::retire_reconciled(
             &runner,
@@ -124,12 +136,13 @@ fn run(cli: Cli) -> i32 {
                 0
             }
             Err(error) => {
-                eprintln!("{error}");
+                error!("{error}");
                 9
             }
         };
     }
     if cli.mode() == cli::Mode::Resume {
+        progress::section("Recovery");
         let state_dir = transaction_directory
             .as_ref()
             .expect("resume has a transaction directory");
@@ -137,7 +150,7 @@ fn run(cli: Cli) -> i32 {
         let journal = match store.load() {
             Ok(journal) => journal,
             Err(error) => {
-                eprintln!("recovery failed: {error}");
+                error!("recovery failed: {error}");
                 return 9;
             }
         };
@@ -162,7 +175,7 @@ fn run(cli: Cli) -> i32 {
                     0
                 }
                 Err(error) => {
-                    eprintln!("{error}");
+                    error!("{error}");
                     9
                 }
             };
@@ -170,7 +183,7 @@ fn run(cli: Cli) -> i32 {
         let state = match git::preflight_resume(&runner, &canonical_flake, &journal) {
             Ok(state) => state,
             Err(error) => {
-                eprintln!("recovery preflight failed: {error}");
+                error!("recovery preflight failed: {error}");
                 eprintln!(
                     "{}",
                     workflow::recovery_summary(&store, &journal, &workflow::SystemPaths::default())
@@ -180,11 +193,16 @@ fn run(cli: Cli) -> i32 {
         };
         return match workflow::resume(&runner, &store, &state, &workflow::SystemPaths::default()) {
             Ok(message) => {
-                println!("Complete: {message}");
+                progress::result(
+                    "Complete",
+                    Style::Success,
+                    "Complete: ",
+                    format_args!("{message}"),
+                );
                 0
             }
             Err(error) => {
-                eprintln!("{error}");
+                error!("{error}");
                 error.exit_code()
             }
         };
@@ -193,7 +211,7 @@ fn run(cli: Cli) -> i32 {
     let state = match git::preflight(&runner, &canonical_flake, require_branch, cli.pushes()) {
         Ok(state) => state,
         Err(error) => {
-            eprintln!("preflight failed: {error}");
+            error!("preflight failed: {error}");
             return 3;
         }
     };
@@ -202,15 +220,18 @@ fn run(cli: Cli) -> i32 {
     }) {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            eprintln!("preflight failed: {error}");
+            error!("preflight failed: {error}");
             return 3;
         }
     };
     if baseline.head != state.head || baseline.branch != state.branch {
-        eprintln!("Git changed during preflight");
+        error!("Git changed during preflight");
         return 9;
     }
     if !cli.quiet && cli.mode() != cli::Mode::ListHosts {
+        if let Some(branch) = &state.branch {
+            progress::line(format_args!("Branch: {branch}"));
+        }
         println!(
             "Preflight passed for {:?}: {} (HEAD {})",
             cli.mode(),
@@ -221,7 +242,7 @@ fn run(cli: Cli) -> i32 {
     let source = match nix::materialize(&runner, &state.root, &baseline.head) {
         Ok(source) => source,
         Err(error) => {
-            eprintln!("preflight failed: {error}");
+            error!("preflight failed: {error}");
             return 3;
         }
     };
@@ -229,7 +250,7 @@ fn run(cli: Cli) -> i32 {
         let hosts = match source.list_hosts(&runner) {
             Ok(hosts) => hosts,
             Err(error) => {
-                eprintln!("host discovery failed: {error}");
+                error!("host discovery failed: {error}");
                 return 3;
             }
         };
@@ -240,11 +261,15 @@ fn run(cli: Cli) -> i32 {
             &baseline.original_lock_hash,
             false,
         ) {
-            eprintln!("concurrency conflict after host discovery: {error}");
+            error!("concurrency conflict after host discovery: {error}");
             return 9;
         }
         if hosts.is_empty() {
-            eprintln!("No NixOS configurations");
+            progress::status(
+                "Warning",
+                Style::Warning,
+                format_args!("No NixOS configurations"),
+            );
         }
         for host in hosts {
             if cli::valid_host_name(&host) {
@@ -255,10 +280,11 @@ fn run(cli: Cli) -> i32 {
         }
         return 0;
     }
+    progress::section("Inputs");
     let candidate = match nix::resolve(&runner, source, &cli.inputs) {
         Ok(candidate) => candidate,
         Err(error) => {
-            eprintln!("input resolution failed: {error}");
+            error!("input resolution failed: {error}");
             return if matches!(error, nix::CandidateError::Selector) {
                 2
             } else {
@@ -273,11 +299,16 @@ fn run(cli: Cli) -> i32 {
         &baseline.original_lock_hash,
         false,
     ) {
-        eprintln!("concurrency conflict: {error}");
+        error!("concurrency conflict: {error}");
         return 9;
     }
     if candidate.changes.is_empty() {
-        println!("Inputs: no changes");
+        progress::result(
+            "Unchanged",
+            Style::Muted,
+            "Inputs: ",
+            format_args!("no changes"),
+        );
         let skipped = match cli.mode() {
             cli::Mode::Publish => {
                 if cli.pushes() {
@@ -289,8 +320,8 @@ fn run(cli: Cli) -> i32 {
             cli::Mode::BuildOnly => "Candidate builds skipped",
             _ => "",
         };
-        if !skipped.is_empty() {
-            progress::line(format_args!("{skipped}"));
+        if !skipped.is_empty() && progress::visible() {
+            progress::notice("Skipped", Style::Muted, format_args!("{skipped}"));
         }
         if cli.mode() != cli::Mode::Update {
             return 0;
@@ -305,7 +336,7 @@ fn run(cli: Cli) -> i32 {
         cli::Mode::Update | cli::Mode::BuildOnly | cli::Mode::Publish
     ) {
         if let Err(error) = nix::verify_build_capabilities(&runner) {
-            eprintln!("preflight failed: {error}");
+            error!("preflight failed: {error}");
             return 3;
         }
     }
@@ -314,7 +345,12 @@ fn run(cli: Cli) -> i32 {
     {
         println!("Input changes:");
         for change in &candidate.changes {
-            println!("  {}", change.summary());
+            progress::result(
+                "Updated",
+                Style::Success,
+                "  ",
+                format_args!("{}", change.summary()),
+            );
         }
     }
     match cli.mode() {
@@ -323,7 +359,7 @@ fn run(cli: Cli) -> i32 {
             let host = match selected_host(&cli, &runner) {
                 Ok(host) => host,
                 Err(error) => {
-                    eprintln!("configuration error: {error}");
+                    error!("configuration error: {error}");
                     return 2;
                 }
             };
@@ -337,7 +373,7 @@ fn run(cli: Cli) -> i32 {
             let available = match candidate.list_hosts(&runner) {
                 Ok(hosts) => hosts,
                 Err(error) => {
-                    eprintln!("candidate host discovery failed: {error}");
+                    error!("candidate host discovery failed: {error}");
                     return 5;
                 }
             };
@@ -346,7 +382,7 @@ fn run(cli: Cli) -> i32 {
             }) {
                 Ok(hosts) => hosts,
                 Err(error) => {
-                    eprintln!("configuration error: {error}");
+                    error!("configuration error: {error}");
                     return 2;
                 }
             };
@@ -370,7 +406,7 @@ fn run(cli: Cli) -> i32 {
             let host = match selected_host(&cli, &runner) {
                 Ok(host) => host,
                 Err(error) => {
-                    eprintln!("configuration error: {error}");
+                    error!("configuration error: {error}");
                     return 2;
                 }
             };
@@ -405,11 +441,16 @@ fn report_mutation(
 ) -> i32 {
     match result {
         Ok(message) => {
-            println!("Complete: {message}");
+            progress::result(
+                "Complete",
+                Style::Success,
+                "Complete: ",
+                format_args!("{message}"),
+            );
             0
         }
         Err(error) => {
-            eprintln!("{error}");
+            error!("{error}");
             let store = transaction::JournalStore::new(directory);
             if let Ok(journal) = store.load() {
                 eprintln!(
@@ -444,6 +485,7 @@ fn build_only<R: CommandRunner>(
     baseline: &git::SafetySnapshot,
     candidate: &nix::Candidate,
 ) -> i32 {
+    progress::section("Build");
     for (index, host) in hosts.iter().enumerate() {
         if progress::visible() {
             println!("Target configuration: {}#{host}", state.root.display());
@@ -456,6 +498,7 @@ fn build_only<R: CommandRunner>(
                 hosts.len()
             ),
             || {
+                progress::hosts_verified(index, hosts.len());
                 nix::build_candidate(runner, candidate, host, &root).and_then(|closure| {
                     nix::verify_rooted_closure(runner, &closure, &root)?;
                     identity::candidate(host, &closure);
@@ -466,7 +509,7 @@ fn build_only<R: CommandRunner>(
         match result {
             Ok(closure) => println!("Build: {host} successful ({})", identity::closure(&closure)),
             Err(error) => {
-                eprintln!("Build failed for {host}: {error}");
+                error!("Build failed for {host}: {error}");
                 if index > 0 {
                     eprintln!("Verified hosts: {}", hosts[..index].join(", "));
                 }
@@ -484,7 +527,7 @@ fn build_only<R: CommandRunner>(
         &baseline.original_lock_hash,
         false,
     ) {
-        eprintln!("concurrency conflict after build: {error}");
+        error!("concurrency conflict after build: {error}");
         return 9;
     }
     println!("Build-only: verified {}.", hosts.join(", "));

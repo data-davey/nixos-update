@@ -15,6 +15,7 @@ pub struct CommandSpec {
     pub args: Vec<OsString>,
     pub cwd: Option<PathBuf>,
     isolated_git: bool,
+    internal_log: bool,
     environment: Vec<(OsString, OsString)>,
 }
 
@@ -25,6 +26,7 @@ impl CommandSpec {
             args: Vec::new(),
             cwd: None,
             isolated_git: false,
+            internal_log: false,
             environment: Vec::new(),
         }
     }
@@ -42,6 +44,15 @@ impl CommandSpec {
     }
     pub fn isolated_git(mut self) -> Self {
         self.isolated_git = true;
+        self
+    }
+
+    pub fn with_build_activity(mut self) -> Self {
+        if crate::progress::observe_build() {
+            self.internal_log = true;
+            self.args
+                .extend(["--log-format".into(), "internal-json".into()]);
+        }
         self
     }
 
@@ -186,6 +197,96 @@ fn adopted_children_are_running() -> io::Result<bool> {
     }
 }
 
+// Nix internal-json is a presentation protocol. Track a single file transfer
+// (actFileTransfer = 101, resProgress = 105). Never display record strings.
+#[derive(Default)]
+struct NixActivity {
+    line: Vec<u8>,
+    oversized: bool,
+    unparsed_record: bool,
+    transfer: Option<u64>,
+    bytes: Option<(u64, u64)>,
+}
+impl NixActivity {
+    fn feed(&mut self, chunk: &[u8], diagnostics: &mut Vec<u8>) {
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
+            let line = part.strip_suffix(b"\n").unwrap_or(part);
+            let take = line.len().min(8192 - self.line.len());
+            self.line.extend_from_slice(&line[..take]);
+            self.oversized |= take < line.len();
+            if part.ends_with(b"\n") {
+                self.finish_line(diagnostics);
+            }
+        }
+    }
+
+    fn finish_line(&mut self, diagnostics: &mut Vec<u8>) {
+        use serde_json::Value;
+        fn retain(out: &mut Vec<u8>, bytes: &[u8]) {
+            let n = bytes.len().min(8192 - out.len());
+            out.extend_from_slice(&bytes[..n]);
+            if out.len() < 8192 {
+                out.push(b'\n');
+            }
+        }
+        let record: Option<Value> = self
+            .line
+            .strip_prefix(b"@nix ")
+            .filter(|_| !self.oversized)
+            .and_then(|json| serde_json::from_slice(json).ok());
+        if let Some(record) = record {
+            let id = record["id"].as_u64();
+            match (record["action"].as_str(), record["type"].as_u64()) {
+                (Some("msg"), _) => {
+                    retain(
+                        diagnostics,
+                        record["msg"].as_str().map_or(&self.line[..], str::as_bytes),
+                    );
+                }
+                (Some("result"), Some(101 | 107)) => {
+                    if let Some(message) = record["fields"][0].as_str() {
+                        retain(diagnostics, message.as_bytes());
+                    }
+                }
+                (Some("start"), Some(101)) if self.transfer.is_none() => {
+                    self.transfer = id;
+                }
+                (Some("stop"), _) if id == self.transfer => {
+                    self.transfer = None;
+                    self.bytes = None;
+                }
+                (Some("result"), Some(105)) if id.is_some() && id == self.transfer => {
+                    self.bytes = transfer_progress(&record["fields"]);
+                }
+                (Some("start" | "result" | "stop"), _) if id.is_some() && id != self.transfer => {}
+                _ => {
+                    self.bytes = None;
+                }
+            }
+        } else {
+            self.transfer = None;
+            self.bytes = None;
+            if self.line.starts_with(b"@nix ") {
+                // Reserve diagnostic space for actual messages, even after a burst of
+                // malformed activity. Remember that Nix wrote something for redaction.
+                self.unparsed_record = true;
+            } else {
+                retain(diagnostics, &self.line);
+            }
+        }
+        self.line.clear();
+        self.oversized = false;
+    }
+}
+fn transfer_progress(fields: &serde_json::Value) -> Option<(u64, u64)> {
+    let [done, expected, running, failed] = fields.as_array()?.as_slice() else {
+        return None;
+    };
+    let (done, expected) = (done.as_u64()?, expected.as_u64()?);
+    (expected > 0 && done <= expected && running.is_u64() && failed.as_u64() == Some(0))
+        .then_some((done, expected))
+}
+
 struct Capture<R> {
     reader: Option<R>,
     bytes: Vec<u8>,
@@ -206,7 +307,7 @@ impl<R: Read + AsRawFd> Capture<R> {
         })
     }
 
-    fn drain(&mut self) -> io::Result<bool> {
+    fn drain(&mut self, activity: &mut Option<NixActivity>) -> io::Result<bool> {
         let Some(reader) = self.reader.as_mut() else {
             return Ok(false);
         };
@@ -215,10 +316,22 @@ impl<R: Read + AsRawFd> Capture<R> {
         for _ in 0..8 {
             match reader.read(&mut buffer) {
                 Ok(0) => {
+                    if let Some(activity) = activity {
+                        if !activity.line.is_empty() {
+                            activity.finish_line(&mut self.bytes);
+                        }
+                        if activity.unparsed_record && self.bytes.is_empty() {
+                            self.bytes.extend_from_slice(b"unrecognised Nix diagnostic");
+                        }
+                    }
                     self.reader = None;
                     break;
                 }
                 Ok(length) => {
+                    if let Some(activity) = activity {
+                        activity.feed(&buffer[..length], &mut self.bytes);
+                        continue;
+                    }
                     let retained = length.min(self.limit.saturating_sub(self.bytes.len()));
                     self.bytes.extend_from_slice(&buffer[..retained]);
                 }
@@ -232,7 +345,24 @@ impl<R: Read + AsRawFd> Capture<R> {
 }
 
 impl SystemRunner {
-    fn captured(&self, spec: &CommandSpec, stdin: Stdio) -> io::Result<CommandOutput> {
+    fn captured(
+        &self,
+        spec: &CommandSpec,
+        stdin: Stdio,
+        prompt: bool,
+    ) -> io::Result<CommandOutput> {
+        crate::progress::clear();
+        let result = self.supervise(spec, stdin, prompt);
+        crate::progress::clear();
+        result
+    }
+
+    fn supervise(
+        &self,
+        spec: &CommandSpec,
+        stdin: Stdio,
+        prompt: bool,
+    ) -> io::Result<CommandOutput> {
         if PROCESS_OWNERSHIP_UNKNOWN.load(Ordering::Relaxed) {
             return Err(UncertainCommand::error(
                 "an earlier command may still have running processes",
@@ -255,12 +385,20 @@ impl SystemRunner {
             .map_err(monitor_error)?;
         let mut stderr = Capture::new(child.stderr.take().expect("piped stderr"), 8192)
             .map_err(monitor_error)?;
+        let mut activity = spec.internal_log.then(NixActivity::default);
         let mut cancellation = None;
         let mut exited = None;
         loop {
-            crate::progress::heartbeat(Instant::now());
-            let stdout_open = stdout.drain().map_err(monitor_error)?;
-            let stderr_open = stderr.drain().map_err(monitor_error)?;
+            crate::progress::heartbeat(
+                Instant::now(),
+                activity
+                    .as_ref()
+                    .filter(|a| a.line.is_empty())
+                    .and_then(|a| a.bytes),
+                prompt,
+            );
+            let stdout_open = stdout.drain(&mut None).map_err(monitor_error)?;
+            let stderr_open = stderr.drain(&mut activity).map_err(monitor_error)?;
             if exited.is_none() {
                 let signal = CANCELLATION.load(Ordering::Relaxed);
                 if signal != 0 && cancellation.is_none() {
@@ -310,16 +448,16 @@ impl SystemRunner {
 
 impl CommandRunner for SystemRunner {
     fn run(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
-        self.captured(spec, Stdio::null())
+        self.captured(spec, Stdio::null(), false)
     }
 
     fn run_streamed(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
-        self.captured(spec, Stdio::inherit())
+        self.captured(spec, Stdio::inherit(), false)
     }
 
     fn run_interactive(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
         // Children can use the controlling terminal for native prompts.
-        self.captured(spec, Stdio::inherit())
+        self.captured(spec, Stdio::inherit(), true)
     }
 }
 pub fn redacted_diagnostics(bytes: &[u8]) -> String {
@@ -352,6 +490,69 @@ mod tests {
                 stderr: vec![],
             })
         }
+    }
+
+    #[test]
+    fn fragmented_activity_reports_only_measured_bytes() {
+        let mut log = NixActivity::default();
+        let mut diag = Vec::new();
+        let start = b"@nix {\"action\":\"start\",\"type\":101,\"id\":7}\n";
+        let measured =
+            b"@nix {\"action\":\"result\",\"type\":105,\"id\":7,\"fields\":[17,25,0,0]}\n";
+        for part in start.iter().chain(measured) {
+            log.feed(std::slice::from_ref(part), &mut diag);
+        }
+        assert_eq!(log.bytes, Some((17, 25)));
+        for fields in ["[17,0,0,0]", "[26,25,0,0]", "[]", "[17,25,0,1]", "null"] {
+            log.feed(
+                format!(
+                    r#"@nix {{"action":"result","type":105,"id":7,"fields":{fields}}}
+"#
+                )
+                .as_bytes(),
+                &mut diag,
+            );
+            assert_eq!(log.bytes, None);
+        }
+        log.feed(measured, &mut diag);
+        log.feed(b"@nix {\"action\":\"stop\",\"id\":7}\n", &mut diag);
+        assert_eq!(log.bytes, None);
+        log.feed(measured, &mut diag);
+        assert_eq!(log.bytes, None);
+        assert!(diag.is_empty());
+        log.feed(start, &mut diag);
+        log.feed(measured, &mut diag);
+        log.feed(b"@nix {broken}\n", &mut diag);
+        assert_eq!(log.bytes, None);
+        log.feed(&[b'x'; 65536], &mut diag);
+        assert!(log.oversized && log.line.len() == 8192);
+        log.feed(b"\n", &mut diag);
+        assert_eq!(diag.len(), 8192);
+    }
+
+    #[test]
+    fn activity_cannot_fill_the_diagnostic_capture_before_a_build_failure() {
+        let mut spec = CommandSpec::new("sh").args([
+            "-c",
+            r#"
+            i=0
+            while [ "$i" -lt 400 ]; do
+                echo '@nix {"action":"start","type":101,"id":99}' >&2
+                i=$((i+1))
+            done
+            echo '@nix {broken}' >&2
+            echo '@nix {"action":"result","type":101,"fields":["build log"]}' >&2
+            printf '@nix {"action":"msg","msg":"private failure"}' >&2
+            echo output
+            exit 31
+        "#,
+        ]);
+        spec.internal_log = true;
+        let out = SystemRunner.run_streamed(&spec).unwrap();
+        assert_eq!(out.code, Some(31));
+        assert_eq!(out.stdout, b"output\n");
+        assert_eq!(out.stderr, b"build log\nprivate failure\n");
+        assert!(redacted_diagnostics(&out.stderr).contains("withheld"));
     }
 
     #[test]
