@@ -245,6 +245,8 @@ pub fn header(
 #[derive(Default)]
 pub struct Summary {
     pub inputs: Option<String>,
+    pub input_names: Vec<String>,
+    pub completion: Option<&'static str>,
     pub system: Vec<String>,
     pub git: Option<String>,
     pub unchanged: bool,
@@ -321,7 +323,7 @@ pub fn finish(mode: crate::cli::Mode, code: i32, duration: Duration) {
                     if summary.unchanged {
                         "System is up to date"
                     } else {
-                        message.as_str()
+                        summary.completion.map_or(message.as_str(), |value| value)
                     }
                 ),
                 display.stdout_color,
@@ -340,6 +342,12 @@ pub fn finish(mode: crate::cli::Mode, code: i32, duration: Duration) {
                     ));
                 }
                 output.push_str(&rendered_line(format_args!("{value}")));
+                if name == "Inputs changed" {
+                    for input in &summary.input_names {
+                        output.push_str("                         ");
+                        output.push_str(&rendered_line(format_args!("{input}")));
+                    }
+                }
             }
             clear();
             let _ = io::stdout().lock().write_all(output.as_bytes());
