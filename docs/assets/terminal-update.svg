@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="850" height="586" viewBox="0 0 850 586" role="img" aria-labelledby="title desc">
+<title id="title">nixos-update successful system update</title>
+<desc id="desc">Two flake inputs updated, system verified and activated, generation 175 to 176, kernel unchanged, Git pushed upstream.</desc>
+<rect width="850" height="586" rx="10" fill="#161b22"/>
+<g font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="16" fill="#e6edf3" xml:space="preserve">
+  <text x="24" y="34">$ nixos-update --push</text>
+  <text x="24" y="56"><tspan fill="#6699ff" font-weight="bold">nixos-update</tspan>  nixos  |  NixOS 26.11  |  branch main  |  generation 175</text>
+
+  <text x="24" y="100"><tspan fill="#6699ff" font-weight="bold">Inputs</tspan></text>
+  <text x="24" y="122"><tspan fill="#55c78a">   Updated</tspan> nixpkgs: 1fbe61b5 -&gt; a70507a5</text>
+  <text x="24" y="144"><tspan fill="#55c78a">   Updated</tspan> umbriel: e78179c9 -&gt; 2a1dca70</text>
+
+  <text x="24" y="188"><tspan fill="#6699ff" font-weight="bold">Build</tspan></text>
+  <text x="24" y="210"><tspan fill="#55c78a">  Verified</tspan> nixos system</text>
+
+  <text x="24" y="254"><tspan fill="#6699ff" font-weight="bold">Activation</tspan></text>
+  <text x="24" y="276">[sudo] password for dave:</text>
+  <text x="24" y="298"><tspan fill="#55c78a"> Activated</tspan> nixos</text>
+
+  <text x="24" y="342"><tspan fill="#6699ff" font-weight="bold">Git</tspan></text>
+  <text x="24" y="364"><tspan fill="#55c78a"> Committed</tspan> flake.lock</text>
+
+  <text x="24" y="408"><tspan fill="#55c78a">  Finished</tspan> System updated (1m 25s)</text>
+  <text x="24" y="430"><tspan fill="#9299a5">           Inputs        </tspan>2 updated</text>
+  <text x="24" y="452">                         nixpkgs</text>
+  <text x="24" y="474">                         umbriel</text>
+  <text x="24" y="496"><tspan fill="#9299a5">           Generation    </tspan>175 -&gt; 176</text>
+  <text x="24" y="518"><tspan fill="#9299a5">           Kernel        </tspan>6.18.70 unchanged</text>
+  <text x="24" y="540"><tspan fill="#9299a5">           Kernel reboot </tspan>Not required</text>
+  <text x="24" y="562"><tspan fill="#9299a5">           Git           </tspan>Pushed to upstream</text>
+</g>
+</svg>
