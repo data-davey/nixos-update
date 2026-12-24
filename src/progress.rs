@@ -137,7 +137,8 @@ pub fn section(name: &'static str) {
         clear();
         progress_line(
             &format!(
-                "{}\n",
+                "{}{}\n",
+                if combined_terminal() { "\n" } else { "" },
                 styled(name, Style::Heading, DISPLAY.get().stderr_color)
             ),
             false,
@@ -221,6 +222,11 @@ pub fn header(
         fields.push(host.to_string());
     }
     if let Some(release) = release {
+        let release = if combined_terminal() && !verbose() {
+            release.split('.').take(2).collect::<Vec<_>>().join(".")
+        } else {
+            release.to_owned()
+        };
         fields.push(format!("NixOS {release}"));
     }
     if let Some(branch) = branch {
@@ -285,12 +291,20 @@ pub fn finish(mode: crate::cli::Mode, code: i32, duration: Duration) {
             if summary.git.is_none() && !summary.unchanged {
                 fields.insert(0, message);
             }
-            result(
+            let display = DISPLAY.get();
+            let mut output = String::from("\n");
+            output.push_str(&action(
                 label,
                 style,
-                "",
-                format_args!("{} ({elapsed})", fields.join("  |  ")),
-            );
+                format_args!("{mode:?} ({elapsed})"),
+                display.stdout_color,
+            ));
+            for field in fields {
+                output.push_str("           ");
+                output.push_str(&rendered_line(format_args!("{field}")));
+            }
+            clear();
+            let _ = io::stdout().lock().write_all(output.as_bytes());
             return;
         }
         result(
