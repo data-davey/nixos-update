@@ -1278,6 +1278,15 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 crate::identity::activated(&self.journal.original_system, system);
             }
             crate::progress::record(|s| {
+                s.completion = if self.journal.publish().is_some() {
+                    None
+                } else if self.journal.configuration_only() {
+                    Some("Configuration updated")
+                } else if self.journal.lock_only() {
+                    Some("Flake inputs updated")
+                } else {
+                    Some("System updated")
+                };
                 let git = if self.journal.configuration_only() {
                     if self.journal.push_receipt.is_some() {
                         "existing commit verified upstream"
