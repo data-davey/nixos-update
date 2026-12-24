@@ -279,7 +279,9 @@ fn summary_field(field: &str) -> (&str, String) {
         ("Kernel reboot", "Not required")
     } else if field == "Reboot required to run the configured kernel release." {
         ("Kernel reboot", "Required")
-    } else if field == "Kernel release unchanged but kernel artefact changed. Reboot required to run the configured kernel." {
+    } else if field
+        == "Kernel release unchanged but kernel artefact changed. Reboot required to run the configured kernel."
+    {
         ("Kernel reboot", "Required (kernel artefact changed)")
     } else if field == "Kernel reboot requirement unavailable." {
         ("Kernel reboot", "Unknown")
@@ -292,7 +294,10 @@ fn summary_field(field: &str) -> (&str, String) {
     } else if field == "pushed to upstream" {
         ("Git", "Pushed to upstream")
     } else if field == "flake.lock uncommitted; Git does not represent the updated configuration" {
-        ("Git", "flake.lock uncommitted; Git does not represent the updated configuration")
+        (
+            "Git",
+            "flake.lock uncommitted; Git does not represent the updated configuration",
+        )
     } else {
         ("", field)
     };
@@ -720,7 +725,11 @@ mod tests {
             ("inputs unchanged", "Inputs", "Unchanged"),
             ("1 input changed", "Inputs", "1 updated"),
             ("input graph changed", "Inputs", "Graph changed"),
-            ("existing commit retained", "Git", "Existing commit retained"),
+            (
+                "existing commit retained",
+                "Git",
+                "Existing commit retained",
+            ),
             (
                 "existing commit verified upstream",
                 "Git",
