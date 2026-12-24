@@ -174,9 +174,6 @@ pub fn compare(s: &SystemSnapshot, candidate: &Path) {
     }
 }
 pub fn activated(old: &SystemSnapshot, new: &SystemSnapshot) {
-    if !progress::visible() {
-        return;
-    }
     let Some(path) = &new.current_closure else {
         return;
     };

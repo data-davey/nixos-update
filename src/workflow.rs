@@ -247,6 +247,7 @@ fn run_transaction<R: CommandRunner>(
                     ));
                 }
                 crate::progress::record(|s| s.unchanged = true);
+                crate::identity::activated(&system, &system);
                 return Ok(format!("Desired system for {host} is already deployed."));
             }
             operation = Operation::UpdateLockOnly;
@@ -445,11 +446,13 @@ pub fn resume<R: CommandRunner>(
         }
         let phase = journal.recovery_from.unwrap_or(journal.phase);
         let publish = journal.publish().is_some();
-        crate::progress::status(
-            "Recovering",
-            crate::progress::Style::Warning,
-            format_args!("from {phase:?}. {}", receipts(&journal)),
-        );
+        if crate::progress::visible() {
+            crate::progress::status(
+                "Recovering",
+                crate::progress::Style::Warning,
+                format_args!("from {phase:?}. {}", receipts(&journal)),
+            );
+        }
         if !publish && crate::progress::visible() {
             let current = read_system(paths);
             crate::identity::current(
@@ -1271,12 +1274,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
         crate::progress::internal("Finalised", "Finalise transaction", || {
             self.transition(Phase::Completed)?;
             retire(self.store, &self.journal, self.lock_inspector)?;
-            if let Some(system) = self
-                .journal
-                .activated_system
-                .as_ref()
-                .filter(|_| !self.journal.lock_only())
-            {
+            if let Some(system) = self.journal.activated_system.as_ref() {
                 crate::identity::activated(&self.journal.original_system, system);
             }
             crate::progress::record(|s| {

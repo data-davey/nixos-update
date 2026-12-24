@@ -129,7 +129,7 @@ The host and repository locks coordinate updater invocations. See [safety bounda
 
 ## Progress and system reporting
 
-The header identifies the target and branch, with the observed local NixOS release and generation for local updates. Routine successful operations, integrity checks, hashes and detailed closure identities appear in verbose mode. The completion summary uses verified transaction evidence and elapsed time. An unchanged result requires both unchanged inputs and a verified match with the deployed system.
+The compact header identifies the host, branch and observed local NixOS release and generation when available. Successful actions use specific labels. Routine internal operations, repeated integrity checks, lock hashes and full closure identities appear in verbose mode. Each changed flake input remains visible by default, with detailed changed lock fields shown in verbose mode. Completion summaries use verified generation, input, kernel, Git and reboot evidence when available, along with elapsed time. An unchanged system gets a separate summary.
 
 Workflow operations report their boundaries to the renderer. During a supervised
 command, the existing polling loop advances one stderr line with a Braille spinner in UTF-8 locales (ASCII elsewhere) and
@@ -148,13 +148,12 @@ Multi-host bars count previously verified hosts in the current build pass.
 When the existing Nix capability check advertises `--log-format internal-json`,
 interactive builds can also show completed and expected bytes for one active
 file transfer. The observer reads bounded newline-delimited records, associates
-numeric progress with a transfer ID and disregards unusable measurements. Nix’s `actBuilds` worker reports completed and running builds through `resProgress`. Its expected count changes as goals enter and leave the plan, so the renderer displays observed counts without a derivation percentage or ETA. A spinner covers other build activity. Neither build decisions nor closure paths
+numeric progress with a transfer ID and disregards unusable measurements. Nix’s `actBuilds` worker reports completed and running build counts through `resProgress`. Its expected count changes as goals enter and leave the plan, so the renderer displays observed counts without a derivation percentage or ETA. A spinner covers other build activity. Neither build decisions nor closure paths
 come from the activity stream.
 
 For local activation, the canonical target of `/run/current-system` identifies
 the activated closure. Its store identity distinguishes configurations even
-when their version strings agree. The display also identifies the system
-profile and booted closure. A generation number requires a matching profile
+when their version strings agree. Verbose output includes the system profile and booted closure. A generation number requires a matching profile
 closure and an identifiable system generation link. The comparison uses the
 verified build output before installing the candidate lock.
 

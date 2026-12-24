@@ -270,7 +270,7 @@ exit "$FIXTURE_EXIT"
     assert!(!compact.contains("Verify repository concurrency"));
     assert!(!compact.contains("Detect input changes"));
     assert!(!compact.contains("Candidate lock SHA-256"));
-    let detailed = resolve(&["--verbose", "--check"], "", "0");
+    let detailed = resolve(&["--verbose", "--check"], "safe diagnostic", "0");
     let messages = String::from_utf8_lossy(&detailed.stderr);
     assert!(
         messages.find("Resolve flake inputs...").unwrap()
@@ -652,6 +652,9 @@ esac
     assert!(!progress.contains("Verify repository concurrency"));
     assert!(!progress.contains("configured kernel unavailable"));
     assert!(!progress.contains("Candidate lock SHA-256"));
+    assert!(progress.contains("nixos-update"));
+    assert!(progress.contains("input"));
+    assert!(progress.contains("system already deployed") || !progress.contains("generation"));
     assert!(!progress.contains('\x1b'));
     let stdout = String::from_utf8_lossy(&built.stdout);
     assert!(
@@ -659,6 +662,7 @@ esac
             < stdout.find("Build: verified web").unwrap()
     );
     assert!(!stdout.contains("changed locked."));
+    assert!(!stdout.contains("locked.rev"));
     assert!(!stdout.contains("fixture-system"));
     for (scenario, host, code) in [
         ("terminal", "db.prod", 0),

@@ -261,7 +261,7 @@ pub fn resolve<R: CommandRunner>(
             });
         }
         let mut lock = fs::read(&candidate_path)?;
-        let detection = crate::progress::begin("Compared", "Detect input changes");
+        let detection = crate::progress::begin_internal("Compared", "Detect input changes");
         let graph = LockGraph::parse(&lock)?;
         graph.validate_snapshot_inputs()?;
         let changes = original.diff(&graph);

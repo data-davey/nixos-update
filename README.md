@@ -120,7 +120,7 @@ Push mode requires read and write access to the configured push destination and 
 
 ### Reading progress
 
-Interactive stderr shows live progress and elapsed time. Redirected stderr and CI retain static waiting notices every 20 seconds. Results remain on stdout. Use `--color auto|always|never` to control workflow colours. The header identifies the target and available system metadata. Local updates summarise inputs, verified generation and kernel changes, Git publication and kernel reboot evidence. Use `--verbose` for operation timings, lock fields and hashes, closure identities and transaction phases. See [progress and system reporting](docs/architecture.md#progress-and-system-reporting).
+Interactive stderr shows live progress and elapsed time. Redirected stderr and CI retain static waiting notices every 20 seconds. Results remain on stdout. Use `--color auto|always|never` to control workflow colours. A compact header identifies the host, branch and available local system metadata. Local updates summarise inputs, verified generation and kernel changes, Git publication and kernel reboot evidence. Use `--verbose` for operation timings, lock fields and hashes, closure identities and transaction phases. See [progress and system reporting](docs/architecture.md#progress-and-system-reporting).
 
 ## Multiple hosts
 

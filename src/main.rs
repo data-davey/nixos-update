@@ -228,7 +228,10 @@ fn run(cli: Cli) -> i32 {
     identity::header(
         (!targets.is_empty()).then_some(targets.as_str()),
         state.branch.as_deref(),
-        cli.mode() == cli::Mode::Update,
+        matches!(
+            cli.mode(),
+            cli::Mode::Update | cli::Mode::Check | cli::Mode::DryRun
+        ),
     );
     if progress::verbose() && cli.mode() != cli::Mode::ListHosts {
         println!(

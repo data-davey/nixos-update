@@ -325,11 +325,15 @@ pub fn begin(success: &'static str, label: impl Into<String>) -> Operation {
     scope(success, label, false)
 }
 
+pub fn begin_internal(success: &'static str, label: impl Into<String>) -> Operation {
+    scope(success, label, true)
+}
+
 fn scope(success: &'static str, label: impl Into<String>, internal: bool) -> Operation {
     if visible() {
         let label = label.into();
         clear();
-        if verbose() && !DISPLAY.get().live {
+        if (!internal || verbose()) && !DISPLAY.get().live {
             line(format_args!("{label}..."));
         }
         let start = Instant::now();
@@ -357,7 +361,7 @@ impl Operation {
                 ("Failed", Style::Error)
             };
             self.active = false;
-            if outcome == "completed" && !verbose() {
+            if outcome == "completed" && !verbose() && (stage.internal || DISPLAY.get().live) {
                 return;
             }
             let elapsed = elapsed(stage.start.elapsed());
@@ -433,6 +437,15 @@ fn terminal_width() -> Option<usize> {
         .then_some(usize::from(size.ws_col))
 }
 
+fn spinner_frame(tick: u128, unicode: bool) -> char {
+    let frames: &[char] = if unicode {
+        &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+    } else {
+        &['|', '/', '-', '\\']
+    };
+    frames[(tick % frames.len() as u128) as usize]
+}
+
 pub fn heartbeat(
     now: Instant,
     transfer: Option<(u64, u64)>,
@@ -445,7 +458,7 @@ pub fn heartbeat(
         let Some(stage) = stack
             .iter_mut()
             .rev()
-            .find(|stage| !live || verbose() || !stage.internal)
+            .find(|stage| verbose() || !stage.internal)
         else {
             return;
         };
@@ -461,12 +474,7 @@ pub fn heartbeat(
         let duration = now.duration_since(stage.start);
         let elapsed = elapsed(duration);
         if live {
-            let frames: &[char] = if DISPLAY.get().unicode {
-                &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
-            } else {
-                &['|', '/', '-', '\\']
-            };
-            let spinner = frames[((duration.as_millis() / 100) % frames.len() as u128) as usize];
+            let spinner = spinner_frame(duration.as_millis() / 100, DISPLAY.get().unicode);
             let mut text = format!(" {elapsed} ");
             if let Some((done, total)) = transfer {
                 text.push_str(&format!("{} {done}/{total} B ", bar(done, total)));
@@ -686,22 +694,30 @@ mod tests {
     #[test]
     fn labels_align_and_only_renderer_styles_are_trusted() {
         for (label, style) in [
-            ("Done", Style::Success),
+            ("Resolved", Style::Success),
             ("Failed", Style::Error),
             ("Skipped", Style::Muted),
             ("Unchanged", Style::Muted),
+            ("Published", Style::Success),
         ] {
             let plain = action(label, style, format_args!("fixture"), false);
             assert_eq!(plain.find("fixture"), Some(11));
         }
         let line = action(
-            "Done",
+            "Resolved",
             Style::Success,
             format_args!("ghp_private \x1b[2J"),
             true,
         );
-        assert_eq!(line, "\x1b[32m      Done\x1b[0m [withheld] \\u{1b}[2J\n");
+        assert_eq!(line, "\x1b[32m  Resolved\x1b[0m [withheld] \\u{1b}[2J\n");
         assert_eq!(bar(u64::MAX, u64::MAX), "[==========]");
+        assert_eq!(
+            styled("working", Style::Active, true),
+            "\x1b[36mworking\x1b[0m"
+        );
+        assert_eq!(spinner_frame(0, true), '⠋');
+        assert_eq!(spinner_frame(7, true), '⠧');
+        assert_eq!(spinner_frame(0, false), '|');
     }
 
     #[test]
