@@ -309,6 +309,12 @@ fn run(cli: Cli) -> i32 {
         .filter(|c| !c.node_id.is_empty())
         .count();
     progress::record(|s| {
+        s.input_names = candidate
+            .changes
+            .iter()
+            .filter(|c| !c.node_id.is_empty())
+            .map(|c| c.label.clone())
+            .collect();
         s.inputs = Some(match changed {
             0 if candidate.changes.is_empty() => "inputs unchanged".into(),
             0 => "input graph changed".into(),
