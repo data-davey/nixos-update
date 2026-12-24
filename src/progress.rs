@@ -261,25 +261,61 @@ pub fn record(update: impl FnOnce(&mut Summary)) {
     SUMMARY.with_borrow_mut(update);
 }
 
-fn summary_field(field: &str) -> (&str, &str) {
-    if field == "inputs unchanged" {
+fn summary_field(field: &str) -> (&str, String) {
+    let (name, value) = if field == "inputs unchanged" {
         ("Inputs", "Unchanged")
-    } else if let Some(value) = field.strip_suffix(" inputs changed") {
-        ("Inputs changed", value)
-    } else if let Some(value) = field.strip_suffix(" input changed") {
-        ("Inputs changed", value)
+    } else if let Some(count) = field
+        .strip_suffix(" inputs changed")
+        .or_else(|| field.strip_suffix(" input changed"))
+    {
+        return ("Inputs", format!("{count} updated"));
+    } else if field == "input graph changed" {
+        ("Inputs", "Graph changed")
     } else if let Some(value) = field.strip_prefix("generation ") {
         ("Generation", value)
     } else if let Some(value) = field.strip_prefix("kernel ") {
         ("Kernel", value)
     } else if field == "No kernel reboot required (booted and configured kernel artefacts match)." {
         ("Kernel reboot", "Not required")
+    } else if field == "Reboot required to run the configured kernel release." {
+        ("Kernel reboot", "Required")
+    } else if field
+        == "Kernel release unchanged but kernel artefact changed. Reboot required to run the configured kernel."
+    {
+        ("Kernel reboot", "Required (kernel artefact changed)")
+    } else if field == "Kernel reboot requirement unavailable." {
+        ("Kernel reboot", "Unknown")
     } else if field == "existing commit retained" {
         ("Git", "Existing commit retained")
+    } else if field == "existing commit verified upstream" {
+        ("Git", "Existing commit verified upstream")
     } else if field == "committed locally" {
         ("Git", "Committed locally")
+    } else if field == "pushed to upstream" {
+        ("Git", "Pushed to upstream")
+    } else if field == "flake.lock uncommitted; Git does not represent the updated configuration" {
+        (
+            "Git",
+            "flake.lock uncommitted; Git does not represent the updated configuration",
+        )
     } else {
         ("", field)
+    };
+    (name, value.to_owned())
+}
+
+fn append_summary_field(output: &mut String, field: &str, input_names: &[String], color: bool) {
+    let (name, value) = summary_field(field);
+    output.push_str("           ");
+    if !name.is_empty() {
+        output.push_str(&styled(&format!("{name:<14}"), Style::Muted, color));
+    }
+    output.push_str(&rendered_line(format_args!("{value}")));
+    if name == "Inputs" && !input_names.is_empty() {
+        for input in input_names {
+            output.push_str("                         ");
+            output.push_str(&rendered_line(format_args!("{input}")));
+        }
     }
 }
 
@@ -332,22 +368,12 @@ pub fn finish(mode: crate::cli::Mode, code: i32, duration: Duration) {
                 if field == "system already deployed" {
                     continue;
                 }
-                let (name, value) = summary_field(&field);
-                output.push_str("           ");
-                if !name.is_empty() {
-                    output.push_str(&styled(
-                        &format!("{name:<14}"),
-                        Style::Muted,
-                        display.stdout_color,
-                    ));
-                }
-                output.push_str(&rendered_line(format_args!("{value}")));
-                if name == "Inputs changed" {
-                    for input in &summary.input_names {
-                        output.push_str("                         ");
-                        output.push_str(&rendered_line(format_args!("{input}")));
-                    }
-                }
+                append_summary_field(
+                    &mut output,
+                    &field,
+                    &summary.input_names,
+                    display.stdout_color,
+                );
             }
             clear();
             let _ = io::stdout().lock().write_all(output.as_bytes());
@@ -669,6 +695,78 @@ fn rendered_line(message: fmt::Arguments<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_summary_aligns_labels_and_input_names() {
+        let mut output = String::new();
+        append_summary_field(
+            &mut output,
+            "2 inputs changed",
+            &["nixpkgs".into(), "umbriel".into()],
+            false,
+        );
+        append_summary_field(&mut output, "generation 175 -> 176", &[], false);
+        append_summary_field(&mut output, "pushed to upstream", &[], false);
+        assert_eq!(
+            output,
+            concat!(
+                "           Inputs        2 updated\n",
+                "                         nixpkgs\n",
+                "                         umbriel\n",
+                "           Generation    175 -> 176\n",
+                "           Git           Pushed to upstream\n",
+            )
+        );
+    }
+
+    #[test]
+    fn completion_summary_labels_all_known_outcomes() {
+        for (field, label, value) in [
+            ("inputs unchanged", "Inputs", "Unchanged"),
+            ("1 input changed", "Inputs", "1 updated"),
+            ("input graph changed", "Inputs", "Graph changed"),
+            (
+                "existing commit retained",
+                "Git",
+                "Existing commit retained",
+            ),
+            (
+                "existing commit verified upstream",
+                "Git",
+                "Existing commit verified upstream",
+            ),
+            ("committed locally", "Git", "Committed locally"),
+            ("pushed to upstream", "Git", "Pushed to upstream"),
+            (
+                "flake.lock uncommitted; Git does not represent the updated configuration",
+                "Git",
+                "flake.lock uncommitted; Git does not represent the updated configuration",
+            ),
+            (
+                "No kernel reboot required (booted and configured kernel artefacts match).",
+                "Kernel reboot",
+                "Not required",
+            ),
+            (
+                "Reboot required to run the configured kernel release.",
+                "Kernel reboot",
+                "Required",
+            ),
+            (
+                "Kernel release unchanged but kernel artefact changed. Reboot required to run the configured kernel.",
+                "Kernel reboot",
+                "Required (kernel artefact changed)",
+            ),
+            (
+                "Kernel reboot requirement unavailable.",
+                "Kernel reboot",
+                "Unknown",
+            ),
+        ] {
+            assert_eq!(summary_field(field), (label, value.to_owned()));
+        }
+    }
+
     #[test]
     fn waiting_is_periodic_and_scoped() {
         configure(Level::Normal);
