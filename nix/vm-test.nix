@@ -1,4 +1,4 @@
-{ pkgs, cli }:
+{ pkgs, cli, interactive ? false }:
 
 let
   commonConfiguration =
@@ -66,5 +66,9 @@ pkgs.testers.runNixOSTest {
       setupScript;
   };
 
-  testScript = builtins.readFile ../tests/vm/test.py;
+  testScript = if interactive then ''
+    start_all()
+    machine.wait_for_unit("multi-user.target")
+    machine.succeed("bash /etc/nixos-update-test/setup.sh")
+  '' else builtins.readFile ../tests/vm/test.py;
 }
