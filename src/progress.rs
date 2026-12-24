@@ -81,15 +81,16 @@ pub fn init(color: crate::cli::Color) {
             .is_ok()
             && terminal_width().is_some();
     }
-    display.unicode = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
-        .is_some_and(|locale| {
-            locale
-                .to_ascii_lowercase()
-                .replace('-', "")
-                .contains("utf8")
-        });
+    display.unicode = std::env::var_os("TERM").as_deref() != Some("linux".as_ref())
+        && ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+            .is_some_and(|locale| {
+                locale
+                    .to_ascii_lowercase()
+                    .replace('-', "")
+                    .contains("utf8")
+            });
     DISPLAY.set(display);
 }
 
@@ -258,6 +259,28 @@ pub fn record(update: impl FnOnce(&mut Summary)) {
     SUMMARY.with_borrow_mut(update);
 }
 
+fn summary_field(field: &str) -> (&str, &str) {
+    if field == "inputs unchanged" {
+        ("Inputs", "Unchanged")
+    } else if let Some(value) = field.strip_suffix(" inputs changed") {
+        ("Inputs changed", value)
+    } else if let Some(value) = field.strip_suffix(" input changed") {
+        ("Inputs changed", value)
+    } else if let Some(value) = field.strip_prefix("generation ") {
+        ("Generation", value)
+    } else if let Some(value) = field.strip_prefix("kernel ") {
+        ("Kernel", value)
+    } else if field == "No kernel reboot required (booted and configured kernel artefacts match)." {
+        ("Kernel reboot", "Not required")
+    } else if field == "existing commit retained" {
+        ("Git", "Existing commit retained")
+    } else if field == "committed locally" {
+        ("Git", "Committed locally")
+    } else {
+        ("", field)
+    }
+}
+
 pub fn finish(mode: crate::cli::Mode, code: i32, duration: Duration) {
     let mut summary = SUMMARY.take();
     let elapsed = elapsed(duration);
@@ -288,20 +311,35 @@ pub fn finish(mode: crate::cli::Mode, code: i32, duration: Duration) {
     }
     if let Some(message) = summary.disposition {
         if combined_terminal() && !verbose() {
-            if summary.git.is_none() && !summary.unchanged {
-                fields.insert(0, message);
-            }
             let display = DISPLAY.get();
             let mut output = String::from("\n");
             output.push_str(&action(
-                label,
-                style,
-                format_args!("{mode:?} ({elapsed})"),
+                "Finished",
+                Style::Success,
+                format_args!(
+                    "{} ({elapsed})",
+                    if summary.unchanged {
+                        "System is up to date"
+                    } else {
+                        message.as_str()
+                    }
+                ),
                 display.stdout_color,
             ));
             for field in fields {
+                if field == "system already deployed" {
+                    continue;
+                }
+                let (name, value) = summary_field(&field);
                 output.push_str("           ");
-                output.push_str(&rendered_line(format_args!("{field}")));
+                if !name.is_empty() {
+                    output.push_str(&styled(
+                        &format!("{name:<14}"),
+                        Style::Muted,
+                        display.stdout_color,
+                    ));
+                }
+                output.push_str(&rendered_line(format_args!("{value}")));
             }
             clear();
             let _ = io::stdout().lock().write_all(output.as_bytes());
