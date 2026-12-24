@@ -10,18 +10,11 @@ Written in Rust, it coordinates flake input updates, NixOS builds, local activat
 
 ## See it in action
 
-```text
-$ nixos-update
-nixos-update  nixos  |  NixOS 26.11  |  branch main  |  generation 174
+![nixos-update terminal showing two updated inputs, successful build and activation, generation 175 to 176, and Git push](docs/assets/terminal-update.svg)
 
-  Finished System is up to date (10s)
-           Inputs        Unchanged
-           Generation    174
-           Kernel        6.18.70 unchanged
-           Kernel reboot Not required
-```
-
-Actual output from a workstation with no pending changes. When updates are available, the terminal reports individual input revisions, live build progress and activation results.
+Example based on a real workstation update, with the completion summary
+shown in its corrected format. Interactive terminals also display live
+progress during long-running operations.
 
 ## Why nixos-update?
 
@@ -44,18 +37,74 @@ It complements [native NixOS automatic upgrades](https://wiki.nixos.org/wiki/Aut
 
 ## Installation
 
-Native packages are available for x86_64 and AArch64 Linux. With Nix flakes enabled:
+### Declarative installation (recommended)
+
+Add nixos-update to your existing NixOS flake inputs:
+
+```nix
+inputs = {
+  # Existing inputs ...
+
+  nixos-update.url = "github:data-davey/nixos-update";
+};
+```
+
+Make the flake inputs available to your NixOS modules. If your existing
+`nixosSystem` configuration does not already pass them, add the following
+to its arguments (assuming your flake outputs bind `inputs`):
+
+```nix
+specialArgs = { inherit inputs; };
+```
+
+Merge this with any existing `specialArgs`. Then add the package to your
+system configuration:
+
+```nix
+{ pkgs, inputs, ... }:
+
+{
+  environment.systemPackages = [
+    inputs.nixos-update.packages.${pkgs.stdenv.hostPlatform.system}.default
+  ];
+}
+```
+
+Commit the configuration and updated lock file using your existing NixOS
+workflow, rebuild the system, then verify the installation:
 
 ```sh
-git clone https://github.com/data-davey/nixos-update.git
-cd nixos-update
-nix profile add .#
 nixos-update --version
 ```
 
-Run as an ordinary user, not root. Local activation requires NixOS and permission to invoke the installed rebuild command through sudo. Use a clean, writable Git-managed flake and configure your Git commit identity.
+Once installed, nixos-update can update itself alongside your other flake inputs.
 
-Read the [supported environments and prerequisites](docs/safety.md#supported-checkouts-and-systems) before updating. Alternative installation methods are described in the [development guide](docs/development.md#alternative-installation-methods).
+### Try without installing
+
+```sh
+nix run github:data-davey/nixos-update -- --check
+```
+
+### Install into your user profile
+
+```sh
+nix profile add github:data-davey/nixos-update
+```
+
+### Requirements
+
+- NixOS with flakes enabled for local system activation.
+- A clean, writable Git-managed configuration repository.
+- A configured Git commit identity.
+- Permission to invoke the installed rebuild command through sudo.
+
+Run nixos-update as an ordinary user, not root.
+
+Native packages are available for x86_64 and AArch64 Linux.
+
+Read the [supported environments and prerequisites](docs/safety.md#supported-checkouts-and-systems)
+before updating. Alternative installation methods are described in the
+[development guide](docs/development.md#alternative-installation-methods).
 
 ## Quick start
 
