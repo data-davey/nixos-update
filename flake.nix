@@ -26,6 +26,10 @@
           nixos-vm-test = import ./nix/vm-test.nix {
             inherit pkgs cli;
           };
+          nixos-ui-vm = (import ./nix/vm-test.nix {
+            inherit pkgs cli;
+            interactive = true;
+          }).driverInteractive;
         });
 
       # Cross-compilation from x86_64 to aarch64

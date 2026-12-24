@@ -163,7 +163,7 @@ fn eval_host_names<R: CommandRunner>(
     flake_ref: &str,
     flake: &Path,
 ) -> Result<Vec<String>, DiscoveryError> {
-    crate::progress::operation("Discover configurations", || {
+    crate::progress::operation("Discovered", "Discover configurations", || {
         let spec = CommandSpec::new("nix")
             .args(["eval", "--json", "--apply", "builtins.attrNames"])
             .args(LOCKED_EVALUATION)
@@ -229,7 +229,7 @@ pub fn resolve<R: CommandRunner>(
     source: PreparedSource,
     input_names: &[String],
 ) -> Result<Candidate, CandidateError> {
-    crate::progress::operation("Resolve flake inputs", || {
+    crate::progress::operation("Resolved", "Resolve flake inputs", || {
         let flake = &source.path;
         let physical_lock = flake.join("flake.lock");
         let original_bytes = fs::read(&physical_lock)?;
@@ -261,7 +261,7 @@ pub fn resolve<R: CommandRunner>(
             });
         }
         let mut lock = fs::read(&candidate_path)?;
-        let detection = crate::progress::begin("Detect input changes");
+        let detection = crate::progress::begin_internal("Compared", "Detect input changes");
         let graph = LockGraph::parse(&lock)?;
         graph.validate_snapshot_inputs()?;
         let changes = original.diff(&graph);
@@ -287,7 +287,7 @@ pub fn materialize<R: CommandRunner>(
     flake: &Path,
     head: &str,
 ) -> io::Result<PreparedSource> {
-    crate::progress::operation("Prepare isolated source", || {
+    crate::progress::internal("Prepared", "Prepare isolated source", || {
         let temp = tempfile::Builder::new()
             .prefix("nixos-update-source-")
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -334,11 +334,14 @@ pub fn materialize<R: CommandRunner>(
 }
 
 pub fn verify_build_capabilities<R: CommandRunner>(runner: &R) -> Result<(), BuildError> {
-    crate::progress::operation("Check build capabilities", || {
+    crate::progress::internal("Checked", "Check build capabilities", || {
         let result = runner
             .run(&CommandSpec::new("nix").args(["build", "--no-accept-flake-config", "--help"]))
             .map_err(|err| BuildError::Spawn(err.to_string()))?;
         let help = String::from_utf8_lossy(&result.stdout);
+        crate::progress::nix_log_capability(
+            help.contains("--log-format") && help.contains("internal-json"),
+        );
         for option in [
             "--out-link",
             "--print-out-paths",
@@ -418,6 +421,7 @@ fn build_spec(
         .args(LOCKED_EVALUATION)
         .args([std::ffi::OsStr::new("--out-link"), root.as_os_str()])
         .args([installable])
+        .with_build_activity()
         .cwd(flake))
 }
 
@@ -475,7 +479,7 @@ pub fn verify_rooted_closure<R: CommandRunner>(
     closure: &Path,
     root: &Path,
 ) -> Result<(), BuildError> {
-    crate::progress::operation("Verify rooted candidate closure", || {
+    crate::progress::internal("Verified", "Verify rooted candidate closure", || {
         if !is_rooted_system_closure(closure, root) {
             return Err(BuildError::InvalidClosure);
         }

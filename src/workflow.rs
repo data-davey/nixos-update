@@ -215,16 +215,20 @@ fn run_transaction<R: CommandRunner>(
     let configuration_only = operation == Operation::ConfigurationOnly;
     let mut desired = None;
     let original_system = if let Some(paths) = system_paths {
-        let system =
-            crate::progress::operation("Identify activated system", || checked_system(paths))
-                .map_err(WorkflowError::Preflight)?;
+        if crate::progress::verbose() {
+            crate::progress::section("System");
+        }
+        let system = crate::progress::internal("Identified", "Identify activated system", || {
+            checked_system(paths)
+        })
+        .map_err(WorkflowError::Preflight)?;
         crate::identity::current(&system, host, &git_state.head, &paths.system_profile);
         if system.current_closure != system.profile_closure {
             return Err(WorkflowError::Preflight(io::Error::other(
                 "current-system and system-profile disagree before update",
             )));
         }
-        let closure = crate::progress::operation("Evaluate desired system", || {
+        let closure = crate::progress::operation("Evaluated", "Evaluate desired system", || {
             nix::desired_closure(runner, candidate, host)
         })?;
         if system.current_closure.as_ref() == Some(&closure) {
@@ -242,6 +246,8 @@ fn run_transaction<R: CommandRunner>(
                         "system changed during evaluation".into(),
                     ));
                 }
+                crate::progress::record(|s| s.unchanged = true);
+                crate::identity::activated(&system, &system);
                 return Ok(format!("Desired system for {host} is already deployed."));
             }
             operation = Operation::UpdateLockOnly;
@@ -253,7 +259,7 @@ fn run_transaction<R: CommandRunner>(
     } else {
         SystemSnapshot::default()
     };
-    let preparation = crate::progress::begin("Prepare durable transaction");
+    let preparation = crate::progress::begin("Prepared", "Prepare durable transaction");
     let checkout_staging = !configuration_only
         && staging::check_filesystems(
             &git_state.root,
@@ -302,6 +308,7 @@ fn run_transaction<R: CommandRunner>(
         staging::probe_exchange(&directory).map_err(WorkflowError::Preflight)?;
     }
     preparation.done();
+    crate::progress::section("Build");
     tx.transition(Phase::BuildStarted)?;
     let build = if let Some(evidence) = tx.journal.publish() {
         let hosts = evidence.hosts.clone();
@@ -311,13 +318,14 @@ fn run_transaction<R: CommandRunner>(
     } else {
         let paths = tx.local_paths()?;
         let root = store.directory().join("built-system");
-        crate::progress::operation(format!("Build candidate system {host}"), || {
+        crate::progress::operation("Verified", format!("Build candidate system {host}"), || {
             let desired = desired.as_ref().expect("evaluated local target");
             let result = if tx.journal.lock_only() {
                 // Pin the already registered output directly, without rebuilding the flake.
                 let spec = CommandSpec::new("nix")
                     .args(["build", "--print-out-paths", "--out-link"])
-                    .args([root.as_os_str(), desired.as_os_str()]);
+                    .args([root.as_os_str(), desired.as_os_str()])
+                    .with_build_activity();
                 nix::build_output(runner, &spec)
             } else {
                 nix::build_candidate(runner, candidate, host, &root)
@@ -326,13 +334,21 @@ fn run_transaction<R: CommandRunner>(
                 if &closure != desired {
                     return Err(BuildError::InvalidOutput);
                 }
-                crate::progress::operation("Verify local candidate closure", || {
+                crate::progress::internal("Verified", "Verify local candidate closure", || {
                     validate_closure(runner, paths, &closure, &root)
                 })?;
-                crate::progress::line(format_args!(
-                    "Build: verified {}",
-                    crate::identity::closure(&closure)
-                ));
+                if crate::progress::verbose() {
+                    crate::progress::line(format_args!(
+                        "Build: verified {}",
+                        crate::identity::closure(&closure)
+                    ));
+                } else if crate::progress::visible() {
+                    crate::progress::notice(
+                        "Verified",
+                        crate::progress::Style::Success,
+                        format_args!("{host} system"),
+                    );
+                }
                 crate::identity::compare(&tx.journal.original_system, &closure);
                 Ok(vec![closure])
             })
@@ -346,8 +362,12 @@ fn run_transaction<R: CommandRunner>(
         Err(error) => {
             return match tx.abort() {
                 Ok(_) => {
-                    eprintln!(
-                        "Candidate build failed before installation. Original lock verified. No commit or push attempted."
+                    crate::progress::status(
+                        "Warning",
+                        crate::progress::Style::Warning,
+                        format_args!(
+                            "Candidate build failed before installation. Original lock verified. No commit or push attempted."
+                        ),
                     );
                     Err(error.into())
                 }
@@ -412,7 +432,7 @@ pub fn resume<R: CommandRunner>(
     state: &GitState,
     paths: &SystemPaths,
 ) -> Result<String, WorkflowError> {
-    crate::progress::operation("Recover transaction", || {
+    crate::progress::operation("Recovered", "Recover transaction", || {
         let journal = store.load()?;
         if journal.repository != state.root {
             return Err(WorkflowError::Recovery(
@@ -426,10 +446,13 @@ pub fn resume<R: CommandRunner>(
         }
         let phase = journal.recovery_from.unwrap_or(journal.phase);
         let publish = journal.publish().is_some();
-        crate::progress::line(format_args!(
-            "Recovering from {phase:?}. {}",
-            receipts(&journal)
-        ));
+        if crate::progress::visible() {
+            crate::progress::status(
+                "Recovering",
+                crate::progress::Style::Warning,
+                format_args!("from {phase:?}. {}", receipts(&journal)),
+            );
+        }
         if !publish && crate::progress::visible() {
             let current = read_system(paths);
             crate::identity::current(
@@ -438,7 +461,11 @@ pub fn resume<R: CommandRunner>(
                 &journal.original_head,
                 &paths.system_profile,
             );
-            if let Some(candidate) = &journal.built_closure {
+            if let Some(candidate) = journal
+                .built_closure
+                .as_ref()
+                .filter(|_| crate::progress::verbose())
+            {
                 crate::progress::line(format_args!(
                     "Recorded candidate for {}: {}",
                     journal.host,
@@ -702,12 +729,14 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 .directory()
                 .join(PublishEvidence::root_name(index, revision));
             let closure = crate::progress::operation(
+                "Verified",
                 format!(
                     "[{}/{}] {phase} validation for {host}",
                     index + 1,
                     hosts.len()
                 ),
                 || {
+                    crate::progress::hosts_verified(index, hosts.len());
                     build(host, &root).and_then(|closure| {
                         nix::verify_rooted_closure(self.runner, &closure, &root)?;
                         Ok(closure)
@@ -720,10 +749,18 @@ impl<R: CommandRunner> Transaction<'_, R> {
                     eprintln!("Unbuilt hosts: {}", hosts[index + 1..].join(", "));
                 }
             })?;
-            if crate::progress::visible() {
+            if crate::progress::verbose() {
                 println!(
                     "{phase} build: verified {host} ({})",
                     crate::identity::closure(&closure)
+                );
+            }
+            if crate::progress::visible() && !crate::progress::verbose() {
+                crate::progress::result(
+                    "Verified",
+                    crate::progress::Style::Success,
+                    "",
+                    format_args!("{phase} build: verified {host}"),
                 );
             }
             crate::identity::candidate(host, &closure);
@@ -805,7 +842,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
     }
 
     fn install(&mut self) -> Result<(), WorkflowError> {
-        crate::progress::operation("Install candidate lock", || {
+        crate::progress::operation("Installed", "Install candidate lock", || {
             if !self.journal.lock_only() {
                 if let Some(paths) = self.paths {
                     activation_command(self.runner, paths)?;
@@ -862,7 +899,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
     }
 
     fn activate(&mut self) -> Result<(), WorkflowError> {
-        crate::progress::operation("Activate and verify candidate system", || {
+        crate::progress::operation("Verified", "Activate and verify candidate system", || {
             let closure = self.verify_closure()?;
             if self.journal.configuration_only()
                 && !self.journal.flags.no_push
@@ -876,6 +913,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 self.journal.activated_system = Some(self.journal.original_system.clone());
                 return self.transition(Phase::Activated);
             }
+            crate::progress::section("Activation");
             let switch =
                 activation_command(self.runner, self.local_paths()?)?.args([closure.as_os_str()]);
             self.check_original(true)?;
@@ -884,7 +922,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
             self.check_original(true)?;
             self.check_system(false)?;
             let output = self.runner.run_interactive(&switch);
-            let verification = crate::progress::begin("Verify activation outcome");
+            let verification = crate::progress::begin("Verified", "Verify activation outcome");
             let observed = read_system(self.local_paths()?);
             self.journal.switch_exit = output.as_ref().ok().and_then(|out| out.code);
             if observed.current_system.is_none()
@@ -908,17 +946,19 @@ impl<R: CommandRunner> Transaction<'_, R> {
             self.journal.switch_exit = Some(0);
             self.transition(Phase::Activated)?;
             verification.done();
-            println!(
-                "Activation: verified {}",
-                crate::identity::closure(&closure)
-            );
-            crate::identity::activated(
-                &self.journal.original_system,
-                self.journal
-                    .activated_system
-                    .as_ref()
-                    .expect("recorded verified activation"),
-            );
+            if crate::progress::verbose() {
+                println!(
+                    "Activation: verified {}",
+                    crate::identity::closure(&closure)
+                );
+            } else {
+                crate::progress::result(
+                    "Activated",
+                    crate::progress::Style::Success,
+                    "Activation: verified ",
+                    format_args!("{}", self.journal.host),
+                );
+            }
             Ok(())
         })
     }
@@ -956,7 +996,8 @@ impl<R: CommandRunner> Transaction<'_, R> {
     }
 
     fn commit_lock(&mut self, summary: &str) -> Result<(), WorkflowError> {
-        crate::progress::operation("Create and verify Git commit", || {
+        crate::progress::section("Git");
+        crate::progress::operation("Committed", "Create and verify Git commit", || {
             self.transition(Phase::CommitStarted)?;
             self.check_original(true)?;
             self.check_system(true)?;
@@ -987,10 +1028,18 @@ impl<R: CommandRunner> Transaction<'_, R> {
             self.check_commit(&commit)?;
             self.journal.commit = Some(commit);
             self.transition(Phase::Committed)?;
-            crate::progress::line(format_args!(
-                "Verified Git commit {}",
-                self.journal.commit.as_deref().unwrap_or("unavailable")
-            ));
+            if crate::progress::verbose() {
+                crate::progress::line(format_args!(
+                    "Verified Git commit {}",
+                    self.journal.commit.as_deref().unwrap_or("unavailable")
+                ));
+            } else if crate::progress::visible() {
+                crate::progress::notice(
+                    "Committed",
+                    crate::progress::Style::Success,
+                    format_args!("flake.lock"),
+                );
+            }
             Ok(())
         })
     }
@@ -1010,7 +1059,8 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.check_commit(&commit)?;
         self.verify_candidate_builds()?;
         self.transition(Phase::RevisionValidationStarted)?;
-        let stage = crate::progress::begin("Validate exact committed revision");
+        crate::progress::section("Publication");
+        let stage = crate::progress::begin("Validated", "Validate exact committed revision");
         let validation = (|| {
             let source = nix::materialize_revision(
                 self.runner,
@@ -1168,7 +1218,7 @@ impl<R: CommandRunner> Transaction<'_, R> {
             ])
             .args([format!("{commit}:refs/heads/{branch}")])
             .cwd(&self.state.root);
-        let stage = crate::progress::begin("Push verified commit to upstream");
+        let stage = crate::progress::begin("Published", "Push verified commit to upstream");
         let result = self.runner.run_interactive(&push);
         if !result.as_ref().is_ok_and(|out| out.code == Some(0)) {
             let outcome = if result.as_ref().is_ok_and(|out| {
@@ -1221,18 +1271,45 @@ impl<R: CommandRunner> Transaction<'_, R> {
     }
 
     fn complete(&mut self, message: String) -> Result<String, WorkflowError> {
-        crate::progress::operation("Finalise transaction", || {
+        crate::progress::internal("Finalised", "Finalise transaction", || {
             self.transition(Phase::Completed)?;
             retire(self.store, &self.journal, self.lock_inspector)?;
-            if let Some(system) = self
-                .journal
-                .activated_system
-                .as_ref()
-                .filter(|_| !self.journal.lock_only())
-            {
+            if let Some(system) = self.journal.activated_system.as_ref() {
                 crate::identity::activated(&self.journal.original_system, system);
             }
-            if let Some(p) = self.journal.publish() {
+            crate::progress::record(|s| {
+                s.completion = if self.journal.publish().is_some() {
+                    None
+                } else if self.journal.configuration_only() {
+                    Some("Configuration updated")
+                } else if self.journal.lock_only() {
+                    Some("Flake inputs updated")
+                } else {
+                    Some("System updated")
+                };
+                let git = if self.journal.configuration_only() {
+                    if self.journal.push_receipt.is_some() {
+                        "existing commit verified upstream"
+                    } else {
+                        "existing commit retained"
+                    }
+                } else if self.journal.push_receipt.is_some() {
+                    "pushed to upstream"
+                } else if self.journal.commit.is_some() {
+                    "committed locally"
+                } else {
+                    "flake.lock uncommitted; Git does not represent the updated configuration"
+                };
+                s.git = Some(git.to_owned());
+                if self.journal.lock_only() {
+                    s.system.push("system already deployed".into());
+                }
+            });
+            if let Some(p) = self
+                .journal
+                .publish()
+                .filter(|_| crate::progress::verbose())
+            {
                 crate::progress::line(format_args!(
                     "Validated candidate and committed revision for {}",
                     p.hosts.join(", ")
@@ -1459,7 +1536,7 @@ fn directory_identity(endpoint: impl AsRef<Path>) -> io::Result<FileIdentity> {
 }
 
 pub fn retire_terminal(store: &JournalStore, journal: &Journal) -> Result<(), WorkflowError> {
-    crate::progress::operation("Retire terminal transaction", || {
+    crate::progress::operation("Archived", "Retire terminal transaction", || {
         retire(store, journal, LockInspector::Native)
     })
 }

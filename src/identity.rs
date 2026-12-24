@@ -66,6 +66,35 @@ fn generation(s: &SystemSnapshot, profile: &Path) -> Option<u64> {
         .parse()
         .ok()
 }
+pub fn header(target: Option<&str>, branch: Option<&str>, local: bool) {
+    if !progress::visible() {
+        return;
+    }
+    if local {
+        let paths = crate::workflow::SystemPaths::default();
+        let snapshot = crate::workflow::read_system(&paths);
+        let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
+        let host = target.or_else(|| {
+            hostname
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| crate::cli::valid_host_name(h))
+        });
+        progress::header(
+            host,
+            snapshot
+                .current_closure
+                .as_deref()
+                .and_then(release)
+                .as_deref(),
+            branch,
+            generation(&snapshot, &paths.system_profile),
+        );
+    } else {
+        progress::header(target, None, branch, None);
+    }
+}
+
 fn running() -> Option<String> {
     version(&fs::read_to_string("/proc/sys/kernel/osrelease").ok()?)
 }
@@ -78,7 +107,7 @@ fn describe(label: &str, path: &Path) {
     ));
 }
 pub fn current(s: &SystemSnapshot, host: &str, head: &str, profile: &Path) {
-    if !progress::visible() {
+    if !progress::verbose() {
         return;
     }
     if let Some(path) = &s.current_closure {
@@ -101,7 +130,7 @@ pub fn current(s: &SystemSnapshot, host: &str, head: &str, profile: &Path) {
     ));
 }
 pub fn candidate(host: &str, path: &Path) {
-    if progress::visible() {
+    if progress::verbose() {
         describe(&format!("Validated {host}"), path);
     }
 }
@@ -124,7 +153,7 @@ fn row(label: &str, left: Option<String>, right: Option<String>, equal: bool) {
     ));
 }
 pub fn compare(s: &SystemSnapshot, candidate: &Path) {
-    if !progress::visible() {
+    if !progress::verbose() {
         return;
     }
     if let Some(old) = &s.current_closure {
@@ -145,22 +174,10 @@ pub fn compare(s: &SystemSnapshot, candidate: &Path) {
     }
 }
 pub fn activated(old: &SystemSnapshot, new: &SystemSnapshot) {
-    if !progress::visible() {
-        return;
-    }
     let Some(path) = &new.current_closure else {
         return;
     };
     let profile = Path::new("/nix/var/nix/profiles/system");
-    for (label, s) in [("Previous", old), ("Activated", new)] {
-        if let Some(path) = &s.current_closure {
-            describe(label, path)
-        }
-        progress::line(format_args!(
-            "{label} generation: {}",
-            generation(s, profile).map_or_else(|| UNKNOWN.into(), |g| g.to_string())
-        ));
-    }
     let run = running();
     let configured = kernel(path);
     let boot = Path::new("/run/booted-system");
@@ -171,10 +188,33 @@ pub fn activated(old: &SystemSnapshot, new: &SystemSnapshot) {
         store_target(&boot.join("kernel")),
         store_target(&path.join("kernel")),
     );
-    progress::line(format_args!(
-        "Running kernel: {}. {message}",
-        run.as_deref().unwrap_or(UNKNOWN)
-    ));
+    if progress::verbose() {
+        for (label, snapshot) in [("Previous", old), ("Activated", new)] {
+            if let Some(path) = snapshot.current_closure.as_deref() {
+                describe(label, path);
+            }
+        }
+        progress::line(format_args!(
+            "Running kernel: {}",
+            run.as_deref().unwrap_or(UNKNOWN)
+        ));
+    }
+    let mut fields = Vec::new();
+    if let Some(to) = generation(new, profile) {
+        fields.push(match generation(old, profile) {
+            Some(from) if from != to => format!("generation {from} -> {to}"),
+            _ => format!("generation {to}"),
+        });
+    }
+    if let Some(to) = configured {
+        fields.push(match old.current_closure.as_deref().and_then(kernel) {
+            Some(from) if from != to => format!("kernel {from} -> {to}"),
+            Some(_) => format!("kernel {to} unchanged"),
+            None => format!("kernel {to}"),
+        });
+    }
+    fields.push(message.to_owned());
+    progress::record(|s| s.system = fields);
 }
 fn reboot_message(
     running: Option<&str>,
@@ -189,7 +229,7 @@ fn reboot_message(
         }
         (Some(a), Some(_), Some(x), Some(y)) if booted == Some(a) => {
             if x == y {
-                "Booted and configured kernel artefacts match."
+                "No kernel reboot required (booted and configured kernel artefacts match)."
             } else {
                 "Kernel release unchanged but kernel artefact changed. Reboot required to run the configured kernel."
             }

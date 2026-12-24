@@ -129,42 +129,31 @@ The host and repository locks coordinate updater invocations. See [safety bounda
 
 ## Progress and system reporting
 
-The default display writes timed operation messages to stderr. Ordinary command
-results remain on stdout, including one configuration per line for
-`--list-hosts`. Terminals, CI logs and redirected files use plain lines without
-colour or cursor controls. Every 20 seconds during a supervised command, a
-waiting message identifies the operation and elapsed time. A waiting message
-can also mean Nix is evaluating, fetching substitutes or waiting for a builder.
+The compact header identifies the host, branch and observed local NixOS release and generation when available. Successful actions use specific labels. Routine internal operations, repeated integrity checks, lock hashes and full closure identities appear in verbose mode. Each changed flake input remains visible by default, with detailed changed lock fields shown in verbose mode. Completion summaries use verified generation, input, kernel, Git and reboot evidence when available, along with elapsed time. An unchanged system gets a separate summary.
 
-In the two-host VM publication fixture, the second configuration produced
-these lines during candidate and committed-revision validation (excerpt):
+Workflow operations report their boundaries to the renderer. During a supervised
+command, the existing polling loop advances one stderr line with a Braille spinner in UTF-8 locales (ASCII elsewhere) and
+elapsed time. It clears the line before permanent output and yields the terminal
+to commands with native prompts. Nested operations share the line. Section and
+status colours use the terminal palette. Results retain their stdout destination,
+including one configuration per line for `--list-hosts`.
 
-```text
-[2/2] Candidate validation for vm.peer...
-[2/2] Candidate validation for vm.peer completed (11s)
-Validated vm.peer: h472b5bsb4fg9b7xjq0qkdq4w59bgng6-nixos-system-vm-27.05.19700101.dirty | NixOS 27.05.19700101.dirty | configured kernel 6.18.65
-[2/2] Clean revision validation for vm.peer...
-[2/2] Clean revision validation for vm.peer completed (10s)
-```
+The renderer detects each stream independently. Redirected stderr, CI and
+`TERM=dumb` use static operation lines and 20-second waiting notices.
+`--color auto|always|never` controls workflow colours. In automatic mode a
+nonempty `NO_COLOR` disables colour. Explicit colour never enables animation
+on a redirected stream. Quiet mode retains the timed outcome and recovery guidance.
 
-A terminal check with delayed input resolution produced:
-
-```text
-Waiting for Resolve flake inputs — elapsed 20s
-```
-
-A resolution failure in the CLI fixture ended before the build:
-
-```text
-Resolve flake inputs failed (0s)
-input resolution failed: Nix could not resolve flake inputs (exit status 1): subprocess diagnostics withheld because they may contain credentials
-Check failed (0s)
-```
+Multi-host bars count previously verified hosts in the current build pass.
+When the existing Nix capability check advertises `--log-format internal-json`,
+interactive builds can also show completed and expected bytes for one active
+file transfer. The observer reads bounded newline-delimited records, associates
+numeric progress with a transfer ID and disregards unusable measurements. Nix’s `actBuilds` worker reports completed and running build counts through `resProgress`. Its expected count changes as goals enter and leave the plan, so the renderer displays observed counts without a derivation percentage or ETA. A spinner covers other build activity. Neither build decisions nor closure paths
+come from the activity stream.
 
 For local activation, the canonical target of `/run/current-system` identifies
 the activated closure. Its store identity distinguishes configurations even
-when their version strings agree. The display also identifies the system
-profile and booted closure. A generation number requires a matching profile
+when their version strings agree. Verbose output includes the system profile and booted closure. A generation number requires a matching profile
 closure and an identifiable system generation link. The comparison uses the
 verified build output before installing the candidate lock.
 
@@ -183,6 +172,5 @@ use classified subprocess errors, including the GitHub rate-limit diagnostic.
 Raw build events, package diffs, authentication diagnostics and command
 environments are excluded. A full log pipe can drop progress messages. On inherited terminals that
 deny nonblocking access, the updater reports operation boundaries and omits
-waiting notices so it can keep draining subprocess output. Live package counts and percentage estimates are
-unavailable. Publication reports candidate and clean-revision validation on
+waiting notices so it can keep draining subprocess output. Publication reports candidate and clean-revision validation on
 the coordinator. Running systems and generations on remote hosts are unknown.

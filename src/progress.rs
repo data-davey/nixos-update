@@ -2,7 +2,7 @@
 use std::{
     cell::RefCell,
     fmt,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     time::{Duration, Instant},
 };
 
@@ -25,29 +25,386 @@ pub fn visible() -> bool {
 pub fn verbose() -> bool {
     LEVEL.get() == Level::Verbose
 }
-pub fn line(message: fmt::Arguments<'_>) {
-    if visible() {
-        progress_line(&rendered_line(message), false);
+#[derive(Clone, Copy, Default)]
+struct Display {
+    live: bool,
+    unicode: bool,
+    stdout_rich: bool,
+    stdout_color: bool,
+    stderr_color: bool,
+}
+
+impl Display {
+    fn detect(
+        color: crate::cli::Color,
+        stdout: bool,
+        stderr: bool,
+        simple: bool,
+        no_color: bool,
+    ) -> Self {
+        let colors = |tty| match color {
+            crate::cli::Color::Always => true,
+            crate::cli::Color::Never => false,
+            crate::cli::Color::Auto => tty && !simple && !no_color,
+        };
+        Self {
+            live: stderr && !simple,
+            unicode: false,
+            stdout_rich: stdout && !simple,
+            stdout_color: colors(stdout),
+            stderr_color: colors(stderr),
+        }
     }
 }
+thread_local! {
+    static DISPLAY: std::cell::Cell<Display> = Default::default();
+    static DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static JSON_SUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn init(color: crate::cli::Color) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let simple = std::env::var_os("CI").is_some()
+        || std::env::var_os("TERM").as_deref() == Some("dumb".as_ref());
+    let mut display = Display::detect(
+        color,
+        io::stdout().is_terminal(),
+        io::stderr().is_terminal(),
+        simple,
+        std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
+    );
+    if display.live {
+        display.live = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open("/proc/self/fd/2")
+            .is_ok()
+            && terminal_width().is_some();
+    }
+    display.unicode = std::env::var_os("TERM").as_deref() != Some("linux".as_ref())
+        && ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+            .is_some_and(|locale| {
+                locale
+                    .to_ascii_lowercase()
+                    .replace('-', "")
+                    .contains("utf8")
+            });
+    DISPLAY.set(display);
+}
+
+pub fn nix_log_capability(supported: bool) {
+    JSON_SUPPORTED.set(supported);
+}
+
+pub fn observe_build() -> bool {
+    visible() && DISPLAY.get().live && JSON_SUPPORTED.get()
+}
+
+pub fn clear() {
+    if DRAWN.replace(false) {
+        progress_line("\r\x1b[2K", true);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Style {
+    Heading,
+    Active,
+    Success,
+    Warning,
+    Error,
+    Muted,
+}
+
+fn styled(text: &str, style: Style, color: bool) -> String {
+    if !color {
+        return text.into();
+    }
+    let code = match style {
+        Style::Active => "36",
+        Style::Heading => "1;34",
+        Style::Success => "32",
+        Style::Warning => "33",
+        Style::Error => "31",
+        Style::Muted => "2",
+    };
+    format!("\x1b[{code}m{text}\x1b[0m")
+}
+
+pub fn section(name: &'static str) {
+    if visible() {
+        clear();
+        progress_line(
+            &format!(
+                "{}{}\n",
+                if combined_terminal() { "\n" } else { "" },
+                styled(name, Style::Heading, DISPLAY.get().stderr_color)
+            ),
+            false,
+        );
+    }
+}
+
+fn action(label: &str, style: Style, message: fmt::Arguments<'_>, color: bool) -> String {
+    format!(
+        "{} {}",
+        styled(&format!("{label:>10}"), style, color),
+        rendered_line(message)
+    )
+}
+
+pub fn notice(label: &'static str, style: Style, message: fmt::Arguments<'_>) {
+    clear();
+    progress_line(
+        &action(label, style, message, DISPLAY.get().stderr_color),
+        false,
+    );
+}
+
+pub fn status(label: &'static str, style: Style, message: fmt::Arguments<'_>) {
+    clear();
+    let line = action(label, style, message, DISPLAY.get().stderr_color);
+    let _ = io::stderr().lock().write_all(line.as_bytes());
+}
+
+// Keep redirected stdout byte-compatible with scripts consuming mode results.
+pub fn result(
+    label: &'static str,
+    style: Style,
+    plain_prefix: &'static str,
+    message: fmt::Arguments<'_>,
+) {
+    clear();
+    let display = DISPLAY.get();
+    if display.stdout_color || display.stdout_rich {
+        let _ = io::stdout()
+            .lock()
+            .write_all(action(label, style, message, display.stdout_color).as_bytes());
+    } else {
+        result_line(io::stdout().lock(), format_args!("{plain_prefix}{message}"));
+    }
+}
+
+pub fn line(message: fmt::Arguments<'_>) {
+    if visible() {
+        clear();
+        let line = rendered_line(message);
+        progress_line(
+            &format!(
+                "{}\n",
+                styled(
+                    line.trim_end_matches('\n'),
+                    Style::Muted,
+                    DISPLAY.get().stderr_color
+                )
+            ),
+            false,
+        );
+    }
+}
+pub fn combined_terminal() -> bool {
+    let display = DISPLAY.get();
+    visible() && display.stdout_rich && display.live
+}
+
+pub fn header(
+    host: Option<&str>,
+    release: Option<&str>,
+    branch: Option<&str>,
+    generation: Option<u64>,
+) {
+    if !visible() {
+        return;
+    }
+    let mut fields = Vec::new();
+    if let Some(host) = host {
+        fields.push(host.to_string());
+    }
+    if let Some(release) = release {
+        let release = if combined_terminal() && !verbose() {
+            release.split('.').take(2).collect::<Vec<_>>().join(".")
+        } else {
+            release.to_owned()
+        };
+        fields.push(format!("NixOS {release}"));
+    }
+    if let Some(branch) = branch {
+        fields.push(format!("branch {branch}"));
+    }
+    if let Some(generation) = generation {
+        fields.push(format!("generation {generation}"));
+    }
+    clear();
+    let name = styled("nixos-update", Style::Heading, DISPLAY.get().stderr_color);
+    let meta = rendered_line(format_args!("{}", fields.join("  |  ")));
+    progress_line(&format!("{name}  {meta}"), false);
+}
+
+#[derive(Default)]
+pub struct Summary {
+    pub inputs: Option<String>,
+    pub input_names: Vec<String>,
+    pub completion: Option<&'static str>,
+    pub system: Vec<String>,
+    pub git: Option<String>,
+    pub unchanged: bool,
+    pub disposition: Option<String>,
+}
+
+thread_local! {
+    static SUMMARY: RefCell<Summary> = RefCell::default();
+}
+
+pub fn record(update: impl FnOnce(&mut Summary)) {
+    SUMMARY.with_borrow_mut(update);
+}
+
+fn summary_field(field: &str) -> (&str, &str) {
+    if field == "inputs unchanged" {
+        ("Inputs", "Unchanged")
+    } else if let Some(value) = field.strip_suffix(" inputs changed") {
+        ("Inputs changed", value)
+    } else if let Some(value) = field.strip_suffix(" input changed") {
+        ("Inputs changed", value)
+    } else if let Some(value) = field.strip_prefix("generation ") {
+        ("Generation", value)
+    } else if let Some(value) = field.strip_prefix("kernel ") {
+        ("Kernel", value)
+    } else if field == "No kernel reboot required (booted and configured kernel artefacts match)." {
+        ("Kernel reboot", "Not required")
+    } else if field == "existing commit retained" {
+        ("Git", "Existing commit retained")
+    } else if field == "committed locally" {
+        ("Git", "Committed locally")
+    } else {
+        ("", field)
+    }
+}
+
+pub fn finish(mode: crate::cli::Mode, code: i32, duration: Duration) {
+    let mut summary = SUMMARY.take();
+    let elapsed = elapsed(duration);
+    if code != 0 {
+        status("Failed", Style::Error, format_args!("{mode:?} ({elapsed})"));
+        return;
+    }
+    let label = if summary.unchanged {
+        "Unchanged"
+    } else {
+        "Finished"
+    };
+    let style = if summary.unchanged {
+        Style::Muted
+    } else {
+        Style::Success
+    };
+    let mut fields = Vec::new();
+    if summary.unchanged {
+        fields.push("system already deployed".to_owned());
+    }
+    if let Some(inputs) = summary.inputs {
+        fields.push(inputs);
+    }
+    fields.append(&mut summary.system);
+    if let Some(git) = &summary.git {
+        fields.push(git.clone());
+    }
+    if let Some(message) = summary.disposition {
+        if combined_terminal() && !verbose() {
+            let display = DISPLAY.get();
+            let mut output = String::from("\n");
+            output.push_str(&action(
+                "Finished",
+                Style::Success,
+                format_args!(
+                    "{} ({elapsed})",
+                    if summary.unchanged {
+                        "System is up to date"
+                    } else {
+                        summary.completion.map_or(message.as_str(), |value| value)
+                    }
+                ),
+                display.stdout_color,
+            ));
+            for field in fields {
+                if field == "system already deployed" {
+                    continue;
+                }
+                let (name, value) = summary_field(&field);
+                output.push_str("           ");
+                if !name.is_empty() {
+                    output.push_str(&styled(
+                        &format!("{name:<14}"),
+                        Style::Muted,
+                        display.stdout_color,
+                    ));
+                }
+                output.push_str(&rendered_line(format_args!("{value}")));
+                if name == "Inputs changed" {
+                    for input in &summary.input_names {
+                        output.push_str("                         ");
+                        output.push_str(&rendered_line(format_args!("{input}")));
+                    }
+                }
+            }
+            clear();
+            let _ = io::stdout().lock().write_all(output.as_bytes());
+            return;
+        }
+        result(
+            "Complete",
+            Style::Success,
+            "Complete: ",
+            format_args!("{message}"),
+        );
+    }
+    if fields.is_empty() {
+        fields.push(format!("{mode:?}"));
+    }
+    status(
+        label,
+        style,
+        format_args!("{} ({elapsed})", fields.join("  |  ")),
+    );
+}
+
 struct Stage {
+    internal: bool,
+    success: &'static str,
     label: String,
     start: Instant,
     last: Instant,
+    hosts: Option<(usize, usize)>,
 }
 pub struct Operation {
     active: bool,
 }
-pub fn begin(label: impl Into<String>) -> Operation {
+pub fn begin(success: &'static str, label: impl Into<String>) -> Operation {
+    scope(success, label, false)
+}
+
+pub fn begin_internal(success: &'static str, label: impl Into<String>) -> Operation {
+    scope(success, label, true)
+}
+
+fn scope(success: &'static str, label: impl Into<String>, internal: bool) -> Operation {
     if visible() {
         let label = label.into();
-        line(format_args!("{label}..."));
+        clear();
+        if (!internal || verbose()) && !DISPLAY.get().live {
+            line(format_args!("{label}..."));
+        }
         let start = Instant::now();
         ACTIVE.with_borrow_mut(|stack| {
             stack.push(Stage {
+                internal,
+                success,
                 label,
                 start,
                 last: start,
+                hosts: None,
             })
         });
     }
@@ -57,13 +414,37 @@ impl Operation {
     fn end(&mut self, outcome: &str) {
         if self.active {
             let stage = ACTIVE.with_borrow_mut(|stack| stack.pop().unwrap());
-            line(format_args!(
-                "{} {outcome} ({})",
-                stage.label,
-                elapsed(stage.start.elapsed())
-            ));
+            clear();
+            let (label, style) = if outcome == "completed" {
+                (stage.success, Style::Success)
+            } else {
+                ("Failed", Style::Error)
+            };
             self.active = false;
+            if outcome == "completed" && !verbose() && (stage.internal || DISPLAY.get().live) {
+                return;
+            }
+            let elapsed = elapsed(stage.start.elapsed());
+            let message = if DISPLAY.get().live {
+                format!("{} ({elapsed})", stage.label)
+            } else {
+                format!("{} {outcome} ({elapsed})", stage.label)
+            };
+            progress_line(
+                &action(
+                    label,
+                    style,
+                    format_args!("{message}"),
+                    DISPLAY.get().stderr_color,
+                ),
+                false,
+            );
         }
+    }
+    fn run<T, E>(self, action: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let result = action()?;
+        self.done();
+        Ok(result)
     }
     pub fn done(mut self) {
         self.end("completed");
@@ -75,13 +456,19 @@ impl Drop for Operation {
     }
 }
 pub fn operation<T, E>(
+    success: &'static str,
     label: impl Into<String>,
     action: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
-    let stage = begin(label);
-    let result = action()?;
-    stage.done();
-    Ok(result)
+    begin(success, label).run(action)
+}
+
+pub fn internal<T, E>(
+    success: &'static str,
+    label: impl Into<String>,
+    action: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    scope(success, label, true).run(action)
 }
 pub fn elapsed(d: Duration) -> String {
     let s = d.as_secs();
@@ -91,18 +478,100 @@ pub fn elapsed(d: Duration) -> String {
         format!("{}m {:02}s", s / 60, s % 60)
     }
 }
-pub fn heartbeat(now: Instant) {
+pub fn hosts_verified(done: usize, total: usize) {
     ACTIVE.with_borrow_mut(|stack| {
         if let Some(stage) = stack.last_mut() {
-            if now.duration_since(stage.last) >= Duration::from_secs(20) {
-                stage.last = now;
-                let message = format!(
-                    "Waiting for {} — elapsed {}",
-                    stage.label,
-                    elapsed(now.duration_since(stage.start))
-                );
-                progress_line(&rendered_line(format_args!("{message}")), true);
+            stage.hosts = Some((done, total));
+        }
+    });
+}
+
+fn bar(done: u64, total: u64) -> String {
+    let filled = (u128::from(done) * 10 / u128::from(total)) as usize;
+    format!("[{}{}]", "=".repeat(filled), "-".repeat(10 - filled))
+}
+
+fn terminal_width() -> Option<usize> {
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    (unsafe { libc::ioctl(2, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col >= 2)
+        .then_some(usize::from(size.ws_col))
+}
+
+fn spinner_frame(tick: u128, unicode: bool) -> char {
+    let frames: &[char] = if unicode {
+        &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+    } else {
+        &['|', '/', '-', '\\']
+    };
+    frames[(tick % frames.len() as u128) as usize]
+}
+
+pub fn heartbeat(
+    now: Instant,
+    transfer: Option<(u64, u64)>,
+    builds: Option<(u64, u64)>,
+    prompt: bool,
+) {
+    let live = DISPLAY.get().live && !prompt;
+    ACTIVE.with_borrow_mut(|stack| {
+        let hosts = stack.iter().rev().find_map(|stage| stage.hosts);
+        let Some(stage) = stack
+            .iter_mut()
+            .rev()
+            .find(|stage| verbose() || !stage.internal)
+        else {
+            return;
+        };
+        let interval = if live {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(20)
+        };
+        if now.duration_since(stage.last) < interval {
+            return;
+        }
+        stage.last = now;
+        let duration = now.duration_since(stage.start);
+        let elapsed = elapsed(duration);
+        if live {
+            let spinner = spinner_frame(duration.as_millis() / 100, DISPLAY.get().unicode);
+            let mut text = format!(" {elapsed} ");
+            if let Some((done, total)) = transfer {
+                text.push_str(&format!("{} {done}/{total} B ", bar(done, total)));
+            } else if let Some((built, running)) = builds {
+                text.push_str(&format!("{built} built, {running} building | "));
+            } else if let Some((done, total)) = hosts {
+                text.push_str(&format!(
+                    "{} {done}/{total} hosts ",
+                    bar(done as u64, total as u64)
+                ));
             }
+            // Clip the ASCII body before attaching the single-column spinner and styling.
+            let label = rendered_line(format_args!("{}", stage.label));
+            text.extend(
+                label
+                    .trim_end()
+                    .chars()
+                    .map(|c| if c.is_ascii() { c } else { '?' }),
+            );
+            let Some(width) = terminal_width() else {
+                clear();
+                return;
+            };
+            text.truncate(width - 2);
+            let text = styled(
+                &format!("{spinner}{text}"),
+                Style::Active,
+                DISPLAY.get().stderr_color,
+            );
+            progress_line(&format!("\r\x1b[2K{text}"), true);
+            DRAWN.set(true);
+        } else {
+            let message = rendered_line(format_args!(
+                "Waiting for {} — elapsed {elapsed}",
+                stage.label
+            ));
+            progress_line(&message, true);
         }
     });
 }
@@ -167,6 +636,7 @@ fn progress_line(message: &str, supervising_child: bool) {
     }
 }
 pub fn result_line(mut writer: impl Write, message: fmt::Arguments<'_>) {
+    clear();
     let _ = writer.write_all(rendered_line(message).as_bytes());
 }
 fn rendered_line(message: fmt::Arguments<'_>) -> String {
@@ -202,11 +672,11 @@ mod tests {
     #[test]
     fn waiting_is_periodic_and_scoped() {
         configure(Level::Normal);
-        let _ = operation("fixture", || {
+        let _ = operation("Checked", "fixture", || {
             let start = ACTIVE.with_borrow(|s| s[0].start);
-            heartbeat(start + Duration::from_secs(19));
+            heartbeat(start + Duration::from_secs(19), None, None, false);
             assert_eq!(ACTIVE.with_borrow(|s| s[0].last), start);
-            heartbeat(start + Duration::from_secs(20));
+            heartbeat(start + Duration::from_secs(20), None, None, false);
             assert_eq!(
                 ACTIVE.with_borrow(|s| s[0].last),
                 start + Duration::from_secs(20)
@@ -217,6 +687,99 @@ mod tests {
         assert_eq!(elapsed(Duration::from_secs(61)), "1m 01s");
         configure(Level::Quiet);
     }
+    #[test]
+    fn full_stderr_pipe_does_not_block_the_supervision_tick() {
+        use rustix::pipe::{PipeFlags, pipe_with};
+        use std::{
+            os::fd::AsRawFd,
+            process::{Command, Stdio},
+            thread,
+        };
+        const PROBE: &str = "NIXOS_UPDATE_TEST_FULL_PROGRESS_PIPE";
+        if std::env::var_os(PROBE).is_some() {
+            configure(Level::Normal);
+            let stage = begin("Checked", "probe");
+            heartbeat(Instant::now() + Duration::from_secs(21), None, None, false);
+            stage.done();
+            return;
+        }
+        let (_reader, writer) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).unwrap();
+        while rustix::io::write(&writer, &[0; 4096]).is_ok() {}
+        assert_eq!(
+            unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, 0) },
+            0
+        );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "progress::tests::full_stderr_pipe_does_not_block_the_supervision_tick",
+            ])
+            .env(PROBE, "1")
+            .stdout(Stdio::null())
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("progress blocked on a full stderr pipe");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn capabilities_are_per_stream_and_animation_is_independent_of_colour() {
+        use crate::cli::Color::*;
+        let mixed = Display::detect(Auto, false, true, false, false);
+        assert!(mixed.live && mixed.stderr_color && !mixed.stdout_color);
+        let stdout = Display::detect(Auto, true, false, false, false);
+        assert!(stdout.stdout_color && !stdout.live && !stdout.stderr_color);
+        let plain = Display::detect(Auto, true, true, true, false);
+        assert!(!plain.live && !plain.stderr_color && !plain.stdout_color);
+        for (color, no_color) in [(Auto, true), (Never, false)] {
+            let mono = Display::detect(color, true, true, false, no_color);
+            assert!(mono.live && !mono.stderr_color && !mono.stdout_color);
+        }
+        let forced = Display::detect(Always, false, false, true, true);
+        assert!(forced.stdout_color && forced.stderr_color && !forced.live);
+    }
+
+    #[test]
+    fn labels_align_and_only_renderer_styles_are_trusted() {
+        for (label, style) in [
+            ("Resolved", Style::Success),
+            ("Failed", Style::Error),
+            ("Skipped", Style::Muted),
+            ("Unchanged", Style::Muted),
+            ("Published", Style::Success),
+        ] {
+            let plain = action(label, style, format_args!("fixture"), false);
+            assert_eq!(plain.find("fixture"), Some(11));
+        }
+        let line = action(
+            "Resolved",
+            Style::Success,
+            format_args!("ghp_private \x1b[2J"),
+            true,
+        );
+        assert_eq!(line, "\x1b[32m  Resolved\x1b[0m [withheld] \\u{1b}[2J\n");
+        assert_eq!(bar(u64::MAX, u64::MAX), "[==========]");
+        assert_eq!(
+            styled("working", Style::Active, true),
+            "\x1b[36mworking\x1b[0m"
+        );
+        assert_eq!(spinner_frame(0, true), '⠋');
+        assert_eq!(spinner_frame(7, true), '⠧');
+        assert_eq!(spinner_frame(0, false), '|');
+    }
+
     #[test]
     fn result_stream_failure_and_control_characters() {
         let mut out = Vec::new();

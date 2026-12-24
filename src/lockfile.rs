@@ -227,6 +227,16 @@ impl LockGraph {
 }
 
 impl NodeChange {
+    pub fn compact(&self) -> String {
+        let (old, new) = (describe(&self.old), describe(&self.new));
+        let label = safe_label(&self.label);
+        if old == new {
+            format!("{label}: input metadata changed")
+        } else {
+            format!("{label}: {old} -> {new}")
+        }
+    }
+
     pub fn summary(&self) -> String {
         let old = describe(&self.old);
         let new = describe(&self.new);

@@ -6,21 +6,39 @@
 
 **nixos-update is a single command to update multiple, complex NixOS environments which are managed through flake and git.**
 
-Written in Rust, it coordinates flake input updates, NixOS builds, local activation and Git publication. It supports individual machines and shared configurations containing multiple NixOS hosts.
+Written in Rust, it coordinates flake input updates, NixOS builds, local activation and Git publication — from a single workstation to shared configurations containing multiple hosts.
+
+## See it in action
+
+```text
+$ nixos-update
+nixos-update  nixos  |  NixOS 26.11  |  branch main  |  generation 174
+
+  Finished System is up to date (10s)
+           Inputs        Unchanged
+           Generation    174
+           Kernel        6.18.70 unchanged
+           Kernel reboot Not required
+```
+
+Actual output from a workstation with no pending changes. When updates are available, the terminal reports individual input revisions, live build progress and activation results.
 
 ## Why nixos-update?
 
-NixOS and Git already provide the individual commands needed to update a system. A typical manual workflow updates the lock file, rebuilds the system, commits the change and optionally pushes it.
+NixOS and Git already provide the commands needed to update a system. The challenge is coordinating them safely when a build fails, an activation is interrupted or a shared dependency affects multiple machines.
 
-The challenge is coordinating those operations when a build fails, an activation is interrupted or a shared dependency update affects several machines.
+nixos-update brings those operations together without requiring a CI service or a custom update script.
 
-nixos-update provides a build-first workflow:
-
-- Resolve input updates privately, without changing the live lock file.
-- Validate candidate configurations before installing the updated lock.
-- Activate and verify the built system on an individual machine.
-- Validate and publish a shared configuration for multiple hosts.
-- Record transaction progress so interrupted operations can be recovered.
+| Capability | What it does |
+| --- | --- |
+| Private input resolution | Resolves updates without modifying the live lock file. |
+| Build-first validation | Builds candidate configurations before installing the updated lock. |
+| Configuration-only updates | Detects committed configuration changes even when flake inputs are unchanged. |
+| Local activation | Activates and verifies the selected system. |
+| Multiple hosts | Validates shared input updates against selected configurations before publication. |
+| Git integration | Commits only a changed lock file and optionally pushes the verified revision. |
+| Recovery | Records durable transaction progress so interrupted operations can be resumed. |
+| Terminal experience | Shows live progress, input changes and a concise completion summary. |
 
 It complements [native NixOS automatic upgrades](https://wiki.nixos.org/wiki/Automatic_system_upgrades) and existing deployment tools. It does not deploy to remote machines or replace runtime health checks.
 
@@ -103,6 +121,7 @@ Use input and host names that exist in your flake. After `--no-commit`, review a
 | `--no-push` | Keep the commit local (the default). |
 | `--retire` | Inspect and archive a manually reconciled or superseded update after confirmation. |
 | `--resume` | Continue a recoverable transaction using its recorded operation, hosts and options. Use its original checkout and state directory. |
+| `--color auto\\|always\\|never` | Control workflow colours. |
 | `-v`, `--verbose` | Show full closure paths and durable transaction phases. |
 | `-q`, `--quiet` | Suppress progress; retain results, errors and recovery instructions. |
 | `-h`, `--help` | Show help. |
@@ -120,7 +139,7 @@ Push mode requires read and write access to the configured push destination and 
 
 ### Reading progress
 
-Timed operations and waiting notices appear on stderr; command results remain on stdout. Local updates report closure identities, NixOS versions, configured kernels and the running kernel where available. Use verbose output for additional transaction details. See [progress and system reporting](docs/architecture.md#progress-and-system-reporting).
+Interactive stderr shows live progress and elapsed time. Redirected stderr and CI retain static waiting notices every 20 seconds. Results remain on stdout. Use `--color auto|always|never` to control workflow colours. A compact header identifies the host, branch and available local system metadata. Local updates summarise inputs, verified generation and kernel changes, Git publication and kernel reboot evidence. Use `--verbose` for operation timings, lock fields and hashes, closure identities and transaction phases. See [progress and system reporting](docs/architecture.md#progress-and-system-reporting).
 
 ## Multiple hosts
 
