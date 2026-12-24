@@ -10,33 +10,7 @@ Written in Rust, it coordinates flake input updates, NixOS builds, local activat
 
 ## See it in action
 
-```text
-$ nixos-update --push
-nixos-update  nixos  |  NixOS 26.11  |  branch main  |  generation 175
-
-Inputs
-   Updated nixpkgs: 1fbe61b5 -> a70507a5
-   Updated umbriel: e78179c9 -> 2a1dca70
-
-Build
-  Verified nixos system
-
-Activation
-[sudo] password for dave:
- Activated nixos
-
-Git
- Committed flake.lock
-
-  Finished System updated (1m 25s)
-           Inputs        2 updated
-                         nixpkgs
-                         umbriel
-           Generation    175 -> 176
-           Kernel        6.18.70 unchanged
-           Kernel reboot Not required
-           Git           Pushed to upstream
-```
+![nixos-update terminal showing two updated inputs, successful build and activation, generation 175 to 176, and Git push](docs/assets/terminal-update.svg)
 
 Example based on a real workstation update, with the completion summary
 shown in its corrected format. Interactive terminals also display live
