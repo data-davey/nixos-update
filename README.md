@@ -4,23 +4,47 @@
 [![Releases](https://img.shields.io/badge/Release-GitHub-181717?logo=github)](https://github.com/data-davey/nixos-update/releases)
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/Licence-GPL--3.0--or--later-blue)](COPYING)
 
-**nixos-update is a single command to update multiple, complex NixOS environments which are managed through flake and git.**
+**nixos-update is a single command to update one or more NixOS environments which are managed through flake and git.**
 
 Written in Rust, it coordinates flake input updates, NixOS builds, local activation and Git publication — from a single workstation to shared configurations containing multiple hosts.
 
 ## See it in action
+### System Update
 
 ![nixos-update terminal showing two updated inputs, successful build and activation, generation 175 to 176, and Git push](docs/assets/terminal-update.svg)
 
-Example based on a real workstation update, with the completion summary
-shown in its corrected format. Interactive terminals also display live
-progress during long-running operations.
+
+### Recovery from a failed update
+
+Resuming an update after an upstream failure is super easy.
+
+```text
+$ nixos-update --resume --flake /etc/nixos
+nixos-update  nixos  |  NixOS 26.11  |  branch main  |  generation 180
+
+Recovery
+Recovering from Committed. Recorded outcomes: activation verified, commit [omitted], push unverified.
+
+  Finished System updated (1s)
+           Generation    179 -> 180
+           Kernel        6.18.70 -> 6.18.71
+           Kernel reboot Required
+           Git           Pushed to upstream
+```
+
+In this example, the transaction resumes without repeating the build or activation.
 
 ## Why nixos-update?
 
-NixOS and Git already provide the commands needed to update a system. The challenge is coordinating them safely when a build fails, an activation is interrupted or a shared dependency affects multiple machines.
+Other distros have a single command to update, why not NixOS?
 
-nixos-update brings those operations together without requiring a CI service or a custom update script.
+NixOS provides multiple ways to define and build a system, add in Git and hope the option hasn't been deprecated. Or cobble together different technologies like a CI or custom script as you *choose-your-own-adventure*. Then have fun when a build fails, an activation is interrupted or a shared dependency is problematic.
+
+I built this as I wanted a single command, not half a dozen, no additional infrastructure to manage (yes I know the irony as I need to manage this repo), and something that knows how to recover.
+
+`nixos-update` brings it all together.
+
+For the next major update, I'm investigating support for *npins* so that this is not dependent on flakes. Feedback welcome, raise an Issue.
 
 | Capability | What it does |
 | --- | --- |
