@@ -16,6 +16,40 @@ Example based on a real workstation update, with the completion summary
 shown in its corrected format. Interactive terminals also display live
 progress during long-running operations.
 
+### Real-world recovery example
+
+During a workstation update on 28 December 2026, nixos-update updated 12
+flake inputs, verified the build, activated generation 180 and committed
+`flake.lock`. A DNS resolution failure then prevented upstream verification.
+
+The updater preserved the transaction journal and reported that activation
+and the local commit had succeeded, but the push remained unverified.
+
+Once DNS resolution was working again, the interrupted transaction was
+resumed. The following is an excerpt of the actual terminal output, with
+the local configuration commit hash omitted:
+
+```text
+$ nixos-update --resume --flake /etc/nixos
+nixos-update  nixos  |  NixOS 26.11  |  branch main  |  generation 180
+
+Recovery
+Recovering from Committed. Recorded outcomes: activation verified, commit [omitted], push unverified.
+
+  Finished System updated (1s)
+           Generation    179 -> 180
+           Kernel        6.18.70 -> 6.18.71
+           Kernel reboot Required
+           Git           Pushed to upstream
+```
+
+Recovery completed in one second without repeating the build or activation.
+This was a real network failure during a routine workstation update, not a
+simulated failure.
+
+For recovery prerequisites and other failure scenarios, see the
+[recovery guide](docs/recovery.md).
+
 ## Why nixos-update?
 
 NixOS and Git already provide the commands needed to update a system. The challenge is coordinating them safely when a build fails, an activation is interrupted or a shared dependency affects multiple machines.
