@@ -16,18 +16,9 @@ Example based on a real workstation update, with the completion summary
 shown in its corrected format. Interactive terminals also display live
 progress during long-running operations.
 
-### Real-world recovery example
+### Recovery from a failed update
 
-During a workstation update on 28 December 2026, nixos-update updated 12
-flake inputs, verified the build, activated generation 180 and committed
-`flake.lock`. A DNS resolution failure then prevented upstream verification.
-
-The updater preserved the transaction journal and reported that activation
-and the local commit had succeeded, but the push remained unverified.
-
-Once DNS resolution was working again, the interrupted transaction was
-resumed. The following is an excerpt of the actual terminal output, with
-the local configuration commit hash omitted:
+Example of resuming an update after an upstream Git failure:
 
 ```text
 $ nixos-update --resume --flake /etc/nixos
@@ -43,12 +34,7 @@ Recovering from Committed. Recorded outcomes: activation verified, commit [omitt
            Git           Pushed to upstream
 ```
 
-Recovery completed in one second without repeating the build or activation.
-This was a real network failure during a routine workstation update, not a
-simulated failure.
-
-For recovery prerequisites and other failure scenarios, see the
-[recovery guide](docs/recovery.md).
+The transaction resumes without repeating the build or activation.
 
 ## Why nixos-update?
 
