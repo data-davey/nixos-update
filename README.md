@@ -42,9 +42,9 @@ NixOS provides multiple ways to define and build a system, add in Git and hope t
 
 I built this as I wanted a single command, not half a dozen, no additional infrastructure to manage (yes I know the irony as I need to manage this repo), and something that knows how to recover.
 
-nixos-update brings it all together.
+`nixos-update` brings it all together.
 
-Next major update I'm investigating support for *npins* so that this is not dependent on flakes. Feedback welcome, raise an Issue.
+For the next major update, I'm investigating support for *npins* so that this is not dependent on flakes. Feedback welcome, raise an Issue.
 
 | Capability | What it does |
 | --- | --- |
