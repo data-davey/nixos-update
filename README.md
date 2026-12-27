@@ -32,7 +32,7 @@ Recovering from Committed. Recorded outcomes: activation verified, commit [omitt
            Git           Pushed to upstream
 ```
 
-The transaction resumes without repeating the build or activation.
+In this example, the transaction resumes without repeating the build or activation.
 
 ## Why nixos-update?
 
@@ -40,11 +40,11 @@ Other distros have a single command to update, why not NixOS?
 
 NixOS provides multiple ways to define and build a system, add in Git and hope the option hasn't been deprecated. Or cobble together different technologies like a CI or custom script as you *choose-your-own-adventure*. Then have fun when a build fails, an activation is interrupted or a shared dependency is problematic.
 
-I built this as I wanted a single command, not half a dozen, no dependencies to manage (yes I know the irony as I need to manage this repo), and something that knows how to recover.
+I built this as I wanted a single command, not half a dozen, no additional infrastructure to manage (yes I know the irony as I need to manage this repo), and something that knows how to recover.
 
 nixos-update brings it all together.
 
-Next major update I think I'll include support for *npins* so that this is not dependent on flakes. Feedback welcome, raise an Issue.
+Next major update I'm investigating support for *npins* so that this is not dependent on flakes. Feedback welcome, raise an Issue.
 
 | Capability | What it does |
 | --- | --- |
