@@ -19,6 +19,20 @@ Use `--resume` with the recorded checkout and the original updater account
 and state directory. Completed or aborted records are moved to
 `retired-<transaction-id>` under the same state root.
 
+The journal records the base HEAD, logical index, tracked working-source
+digest, lock evidence and effective commit decision. Resume expects the same
+working edits and staging as at the start, apart from the recorded lock or
+commit transition. If an editor changed a file or you staged another change,
+preserve that work before reconciling the difference. Never discard changes
+to make the checkout clean. A digest cannot reconstruct discarded edits.
+The rooted closure identifies the built system even when HEAD alone cannot.
+
+If input resolution or a known build failure stops before installation, the
+live lock remains untouched. After an uncertain switch, inspect both system
+links, services and lock evidence before manual reconciliation. A modified
+starting lock stays in place. A dirty-start transaction never acquires an
+automatic commit on resume.
+
 For a configuration-only transaction, `Built` resumes at activation using the rooted closure. `Activated` resumes at verification of the existing checkout and any requested upstream check. The journal retains identical lock backups and the original lock inode stays in place. An interruption at `ActivationStarted` still requires manual inspection. For a lock-only update, resume verifies the recorded deployment before finishing the lock commit.
 
 An interrupted switch or commit can have side effects even when the
@@ -72,11 +86,12 @@ If the updater reported that push subprocesses may still be running, manual
 inspection is required. Git transport errors include recognized reasons
 from stderr while withholding URLs and arbitrary helper or hook output.
 
-Journal schemas 4 and 5 record the operation and, when applicable, the
+Schemas 6 and 7 require tracked source evidence. Older journals retain their
+original clean or lock-only requirements. Schemas 4 through 7 record the operation and, when applicable, the
 frozen host selection, rooted candidate and clean revision outputs,
-upstream binding and push receipt. Schema 5 selects checkout-local staging
-and records its directory identity. Its `Built` receipt binds the staged
-candidate and live original by identity and hash. Schema 4 and supported
+upstream binding and push receipt. Schemas 5 and 7 select checkout-local staging
+and record its directory identity. Their `Built` receipt binds the staged
+candidate and live original by identity and hash. Schemas 4, 6 and supported
 older journals continue using their original state-local exchange path.
 Fully evidenced schema 3 records and
 schema 2 local-only records are interpreted as local activation.
@@ -86,7 +101,7 @@ terminal records without a durable push receipt require manual recovery.
 1. Stop other writers and confirm that the previous updater and its
    children, including switch processes and Git hooks, have stopped.
    If their status is uncertain, leave the journal in place. Keep private
-   copies of the active state and live lock. For schema 5, preserve the
+   copies of the active state and live lock. For schemas 5 and 7, preserve the
    recorded checkout's `.git/nixos-update-<transaction-id>` directory too.
    Compare both exchange names with the journal's identities and hashes.
    Before exchange, the staged file contains the candidate. After exchange,
@@ -117,6 +132,6 @@ terminal records without a durable push receipt require manual recovery.
    outcome. If you need to keep the built closure, establish a separate
    Nix GC root first. With all updaters stopped, move the whole active
    directory to a new private archive name under the same state root.
-   For schema 5, also archive the verified checkout-local staging evidence
+   For schemas 5 and 7, also archive the verified checkout-local staging evidence
    privately before removing its directory. Retain all lock copies. Reconcile and archive legacy or unreadable
    state manually as well.

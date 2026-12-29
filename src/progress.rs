@@ -264,6 +264,12 @@ pub fn record(update: impl FnOnce(&mut Summary)) {
 fn summary_field(field: &str) -> (&str, String) {
     let (name, value) = if field == "inputs unchanged" {
         ("Inputs", "Unchanged")
+    } else if field == "input refresh skipped (modified flake.lock)" {
+        ("Inputs", "Refresh skipped (modified flake.lock)")
+    } else if field == "local changes preserved" {
+        ("Git", "Local changes preserved")
+    } else if field == "commit skipped (local changes), flake.lock unstaged" {
+        ("Git", "Commit skipped (local changes), flake.lock unstaged")
     } else if let Some(count) = field
         .strip_suffix(" inputs changed")
         .or_else(|| field.strip_suffix(" input changed"))

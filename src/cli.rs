@@ -47,7 +47,7 @@ pub struct Cli {
     /// Build a candidate without activation or Git changes
     #[arg(long = "build-only")]
     pub build_only: bool,
-    /// List configurations in the committed flake using its existing lock
+    /// List configurations in the tracked working flake using its existing lock
     #[arg(long)]
     pub list_hosts: bool,
     /// Validate selected configurations and commit the lock for publication
@@ -59,7 +59,7 @@ pub struct Cli {
     /// Push the verified commit to the configured upstream branch (SSH, HTTPS or local)
     #[arg(long, conflicts_with_all = ["no_commit", "no_push"])]
     pub push: bool,
-    /// Activate and commit locally without pushing (the default)
+    /// Keep eligible lock commits local (the default)
     #[arg(long = "no-push")]
     pub no_push: bool,
     /// Resume a recorded interrupted transaction

@@ -2,7 +2,10 @@
 
 The opt-in integration test exercises real NixOS builds, live activation,
 multi-host publication, local Git pushes and recovery from interrupted transactions in a disposable
-QEMU guest. It does not switch the host system.
+QEMU guest. It also removes the upstream binding, activates unstaged,
+staged and partially staged modules with unchanged inputs, checks the live
+index and lock, rejects drift on resume and verifies a repeated run creates
+no generation. It does not switch the host system.
 
 ## Running the test
 
@@ -102,6 +105,7 @@ NixOS installations.
 | Committed configuration and rollback | Interrupt a configuration-only update at `Built`, resume with the existing pushed HEAD, verify the deployed marker and both links, then roll back and reconcile again. |
 | Unaffected local output | Documentation and peer-only commits preserve the local generation. An input-only change with the same selected output commits the new lock without switching. |
 | Recover publication after its local commit | Interrupt `--publish --all-hosts --push` before clean-revision validation. Resume validates both targets and pushes the existing commit while preserving the coordinator's current system and raw profile link. |
+| Activate working configurations | With no upstream, activate unstaged, staged and partially staged modules. Verify drift rejection on resume, staging preservation, lock identity and a final no-op. |
 
 The fixture bind-mounts separate `@` and `@home` subvolumes of a disposable
 Btrfs image at the checkout and default XDG state location. Setup checks the

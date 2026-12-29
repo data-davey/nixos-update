@@ -128,7 +128,7 @@ fn retirement_preserves_delivered_and_superseded_transactions() {
         assert!(fake.calls.borrow().iter().all(|c| c.program == "git"
             && !["commit", "push", "reset", "add"].contains(&c.args[0].to_str().unwrap())));
         if superseded {
-            let next = preflight(&SystemRunner, repo.path(), true, true).unwrap();
+            let (next, _) = preflight(&SystemRunner, repo.path(), true, true).unwrap();
             let source = nix::materialize(&fake, repo.path(), &next.head).unwrap();
             let next_candidate = nix::resolve(&fake, source, &[]).unwrap();
             run_update(

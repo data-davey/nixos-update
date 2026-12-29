@@ -50,7 +50,7 @@ For the next major update, I'm investigating support for *npins* so that this is
 | --- | --- |
 | Private input resolution | Resolves updates without modifying the live lock file. |
 | Build-first validation | Builds candidate configurations before installing the updated lock. |
-| Configuration-only updates | Detects committed configuration changes even when flake inputs are unchanged. |
+| Configuration-only updates | Detects tracked configuration changes even when flake inputs are unchanged. |
 | Local activation | Activates and verifies the selected system. |
 | Multiple hosts | Validates shared input updates against selected configurations before publication. |
 | Git integration | Commits only a changed lock file and optionally pushes the verified revision. |
@@ -118,8 +118,8 @@ nix profile add github:data-davey/nixos-update
 ### Requirements
 
 - NixOS with flakes enabled for local system activation.
-- A clean, writable Git-managed configuration repository.
-- A configured Git commit identity.
+- A writable Git checkout with tracked `flake.nix` and `flake.lock`.
+- A configured Git identity when creating commits.
 - Permission to invoke the installed rebuild command through sudo.
 
 Run nixos-update as an ordinary user, not root.
@@ -153,7 +153,39 @@ When ready, update the system:
 nixos-update
 ```
 
-The updater evaluates the selected host and compares its desired system with the running system and system profile. A committed Home Manager or NixOS module change can therefore trigger activation with the existing lock. If the desired closure is already deployed, the updater skips the switch. It commits only a changed lock. To request upstream verification and delivery, run:
+The updater compares the selected host’s desired closure with the running
+system and system profile. A NixOS or Home Manager edit can trigger activation
+even when inputs are unchanged. A matching closure skips the switch.
+
+### Test local changes before committing
+
+Edit tracked files and run `nixos-update`. For a new module, first make it
+visible to the Git-backed flake.
+
+```sh
+git add modules/networking.nix
+nixos-update
+git diff --cached
+git diff
+```
+
+The build uses the current file contents, including edits made after staging.
+Untracked files are excluded. The updater preserves your staged and unstaged
+changes. Local commits can be ahead of upstream or on a branch with no remote.
+A local update never needs the configuration remote. Nix may still fetch inputs.
+
+- With a clean tracked checkout, the updater commits a changed lock locally
+  after verification unless you use `--no-commit`.
+- With tracked edits, the updater leaves any newly updated lock unstaged.
+  Review and commit your changes together when ready.
+- With staged or unstaged changes to `flake.lock`, the updater skips input
+  refresh and uses the working lock. Both lock versions stay intact. Reconcile
+  the lock before refreshing inputs or requesting `--input`. The current lock
+  must already support the configuration for locked evaluation to succeed.
+
+Both `--publish` and `--push` require a clean tracked checkout. Pushing also
+requires the configured upstream to point at the starting commit.
+To request upstream verification and delivery, run:
 
 ```sh
 nixos-update --push
@@ -174,7 +206,7 @@ The normal update does not ask for confirmation apart from native authentication
 | Resume an interrupted transaction | `nixos-update --resume` |
 | Retire a manually reconciled transaction | `nixos-update --retire` |
 
-Use input and host names that exist in your flake. After `--no-commit`, review and commit the modified lock before another update.
+Use input and host names that exist in your flake. After `--no-commit`, you can continue testing edits with the modified lock.
 
 ### Command reference
 
@@ -183,11 +215,11 @@ Use input and host names that exist in your flake. After `--no-commit`, review a
 | `--flake PATH` | Use this Git repository root. Defaults to `/etc/nixos`. |
 | `--host NAME` | Select `nixosConfigurations.<NAME>`. Defaults to the local hostname for update or build-only. Repeat with `--build-only` or `--publish`. |
 | `--all-hosts` | Select every NixOS configuration in the candidate. Use with `--build-only` or `--publish`. Conflicts with `--host`. |
-| `--input NAME` | Update a locked input. Repeat to select multiple inputs. Use slash-separated names for nested inputs. Omit to update all inputs. |
+| `--input NAME` | Update a locked input. Repeat to select multiple inputs. Use slash-separated names for nested inputs. Omit to refresh all inputs when the lock is clean. |
 | `--check` | Report input changes, if any, without writing the live lock. |
-| `--dry-run` | Report input changes and, when there are changes, print the default update plan. It skips build and activation; the default plan does not push. |
-| `--list-hosts` | List configuration names from the committed checkout using its existing lock. Skip input updates and builds. |
-| `--build-only` | Build the selected systems against one private candidate lock. Keep the live lock, system profiles and Git state intact. Output roots are temporary. |
+| `--dry-run` | Preview input changes and the local activation and commit plan without building or switching. |
+| `--list-hosts` | List configuration names from the tracked working configuration using its existing lock. Skip input updates and builds. |
+| `--build-only` | Build selected systems when inputs change or tracked edits exist. Keep the live lock, system profiles and Git state intact. Output roots are temporary. |
 | `--publish` | Build the selected systems, commit only `flake.lock`, then validate the exact clean commit. Requires explicit host selection. |
 | `--no-commit` | Activate and leave the updated lock uncommitted. Also skips push. |
 | `--push` | Push the verified update or publication commit to the configured upstream using Git. |
@@ -204,7 +236,7 @@ Choose at most one of `--check`, `--dry-run`, `--list-hosts`, `--build-only`,
 `--publish`, `--resume`, and `--retire`. Git options apply only to update or publication; use `--no-commit` only with local activation.
 `--push` conflicts with `--no-commit` and `--no-push`.
 `--host` is unavailable with `--check`, `--list-hosts`, `--resume`, and `--retire`.
-`--input` is unavailable with `--list-hosts`, `--resume`, and `--retire`. Verbose and quiet are mutually exclusive. With unchanged inputs, check, dry-run, build-only and publication finish after input resolution. A normal update still checks the selected deployment. A
+`--input` is unavailable with `--list-hosts`, `--resume`, and `--retire`. Verbose and quiet are mutually exclusive. With unchanged inputs, publication skips builds. Build-only still validates tracked edits. A normal update still checks the selected deployment. A
 successful `--check` also exits zero when changes are available. Preview
 and check can fetch input metadata and write to Nix caches.
 
@@ -239,7 +271,7 @@ nixos-update --flake . --publish --all-hosts --push
 
 Publication builds the selected candidates, commits only the updated lock and validates the selected outputs again at the exact clean commit before pushing. Without `--push`, the commit remains local.
 
-Neither build-only nor publication activates the coordinator or remote hosts. Deploy the published revision using your existing deployment workflow. With unchanged inputs, no host builds are performed. A selected subset does not establish compatibility for unselected hosts.
+Neither build-only nor publication activates the coordinator or remote hosts. Deploy the published revision using your existing deployment workflow. With unchanged inputs and a clean tracked checkout, no host builds are performed. A selected subset does not establish compatibility for unselected hosts.
 
 ## Safety and recovery
 

@@ -202,12 +202,26 @@ fn run_transaction<R: CommandRunner>(
         &baseline.original_lock_hash,
         false,
     )?;
+    let no_commit = cli.no_commit || baseline.source.tracked_dirty;
+    if baseline.source.tracked_dirty && (cli.pushes() || matches!(operation, Operation::Publish(_)))
+    {
+        return Err(WorkflowError::Preflight(io::Error::other(
+            git::PreflightError::Uncommitted,
+        )));
+    }
+    if baseline.source.lock_dirty && !candidate.changes.is_empty() {
+        return Err(WorkflowError::Recovery(
+            "refusing to replace a modified flake.lock".into(),
+        ));
+    }
     let live = git_state.root.join("flake.lock");
     let (live_file, original_lock) = lock_inspector
         .open(&live)
         .map_err(WorkflowError::Preflight)?;
     let lock_metadata = live_file.metadata().map_err(WorkflowError::Preflight)?;
-    if hash(&original_lock) != baseline.original_lock_hash {
+    if hash(&original_lock) != baseline.original_lock_hash
+        || FileIdentity::from(&lock_metadata) != baseline.original_lock_id
+    {
         return Err(WorkflowError::Recovery(
             "live flake.lock changed during preparation".into(),
         ));
@@ -265,13 +279,14 @@ fn run_transaction<R: CommandRunner>(
             &git_state.root,
             transaction_directory,
             &live_file,
-            !cli.no_commit,
+            !no_commit,
         )
         .map_err(WorkflowError::Preflight)?;
     let store = JournalStore::new(transaction_directory);
     let journal = store.create(
         JournalStart {
             checkout_staging,
+            source: baseline.source.clone(),
             repository: git_state.root.clone(),
             original_head: git_state.head.clone(),
             host: host.to_owned(),
@@ -285,7 +300,7 @@ fn run_transaction<R: CommandRunner>(
             flags: RequestedFlags {
                 inputs: cli.inputs.clone(),
                 build_only: false,
-                no_commit: cli.no_commit,
+                no_commit,
                 no_push: !cli.pushes(),
             },
         },
@@ -474,6 +489,19 @@ pub fn resume<R: CommandRunner>(
                 crate::identity::compare(&current, candidate);
             }
         }
+        if let Some(source) = &journal.source {
+            if crate::progress::verbose() {
+                crate::progress::line(format_args!(
+                    "Tracked source SHA-256 (excluding lock): {}",
+                    source.digest
+                ));
+            }
+            if source.lock_dirty {
+                crate::progress::record(|s| {
+                    s.inputs = Some("input refresh skipped (modified flake.lock)".into())
+                });
+            }
+        }
         let mut tx = Transaction {
             runner,
             store,
@@ -624,11 +652,22 @@ impl<R: CommandRunner> Transaction<'_, R> {
         } else {
             &self.journal.original_lock_hash
         };
+        let source = match &self.journal.source {
+            Some(source) => source.clone(),
+            None => git::legacy_source(self.runner, &self.state.root, installed)
+                .map_err(RevalidationError::from)?,
+        };
         let expected = SafetySnapshot {
+            source,
             head: self.journal.original_head.clone(),
             branch: self.journal.branch.clone(),
             index_hash: index.to_owned(),
             original_lock_hash: self.journal.original_lock_hash.clone(),
+            original_lock_id: self
+                .journal
+                .original_lock_id
+                .clone()
+                .ok_or_else(|| self.manual("missing original lock identity"))?,
         };
         if installed {
             self.check_live_candidate()?;
@@ -974,7 +1013,29 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 }
                 self.journal.push_receipt = Some(head.clone());
             }
+            if self
+                .journal
+                .source
+                .as_ref()
+                .is_some_and(|s| s.tracked_dirty)
+            {
+                return self
+                    .complete("Activated working configuration. Local changes preserved.".into());
+            }
             return self.complete(format!("Activated configuration at {head}."));
+        }
+        if self
+            .journal
+            .source
+            .as_ref()
+            .is_some_and(|s| s.tracked_dirty)
+        {
+            let outcome = if self.journal.lock_only() {
+                "Desired system already deployed"
+            } else {
+                "Activated working configuration"
+            };
+            return self.complete(format!("{outcome}. Automatic commit skipped because of local changes. Updated flake.lock remains unstaged."));
         }
         if self.journal.flags.no_commit && self.journal.lock_only() {
             return self.complete(
@@ -1106,8 +1167,20 @@ impl<R: CommandRunner> Transaction<'_, R> {
         self.verify_commit_contents(commit)?;
         let snapshot =
             git::safety_snapshot(self.runner, &self.state.root).map_err(RevalidationError::from)?;
-        if snapshot.head != commit || snapshot.branch != self.journal.branch {
-            return Err(self.manual("branch or HEAD changed"));
+        if self.journal.source.is_none() {
+            git::legacy_source(self.runner, &self.state.root, false)
+                .map_err(RevalidationError::from)?;
+        }
+        if snapshot.source.tracked_dirty
+            || self
+                .journal
+                .source
+                .as_ref()
+                .is_some_and(|s| s.digest != snapshot.source.digest)
+            || snapshot.head != commit
+            || snapshot.branch != self.journal.branch
+        {
+            return Err(self.manual("branch, HEAD, index or tracked source changed after commit"));
         }
         git::revalidate(
             self.runner,
@@ -1287,7 +1360,18 @@ impl<R: CommandRunner> Transaction<'_, R> {
                 } else {
                     Some("System updated")
                 };
-                let git = if self.journal.configuration_only() {
+                let git = if self
+                    .journal
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.tracked_dirty)
+                {
+                    if self.journal.configuration_only() {
+                        "local changes preserved"
+                    } else {
+                        "commit skipped (local changes), flake.lock unstaged"
+                    }
+                } else if self.journal.configuration_only() {
                     if self.journal.push_receipt.is_some() {
                         "existing commit verified upstream"
                     } else {
@@ -1375,7 +1459,9 @@ fn receipts(journal: &Journal) -> String {
         journal
             .commit
             .as_deref()
-            .unwrap_or(if journal.configuration_only() {
+            .unwrap_or(if journal.flags.no_commit {
+                "skipped"
+            } else if journal.configuration_only() {
                 "existing HEAD"
             } else {
                 "unverified"
@@ -1399,6 +1485,12 @@ pub fn recovery_summary(store: &JournalStore, journal: &Journal, paths: &SystemP
         );
     }
     let now = read_system(paths);
+    let source = journal.source.as_ref().map_or(String::new(), |source| {
+        format!(
+            " Base HEAD {}, tracked source {}.",
+            journal.original_head, source.digest
+        )
+    });
     let exchange = if journal.configuration_only() {
         "Original lock retained in place.".to_string()
     } else {
@@ -1408,7 +1500,7 @@ pub fn recovery_summary(store: &JournalStore, journal: &Journal, paths: &SystemP
         )
     };
     format!(
-        "Transaction {} ({:?}) for {:?} host {}. Journal {}. {exchange} Commit {:?}. Original {}, candidate {}. current-system={:?} (recorded {:?}), system-profile={:?} (recorded {:?}). Preserve all files and see README.md manual recovery. {}",
+        "Transaction {} ({:?}) for {:?} host {}. Journal {}.{source} {exchange} Commit {:?}. Original {}, candidate {}. current-system={:?} (recorded {:?}), system-profile={:?} (recorded {:?}). Preserve all files and see README.md manual recovery. {}",
         journal.transaction_id,
         journal.recovery_from.unwrap_or(journal.phase),
         journal.repository,
@@ -1895,8 +1987,7 @@ mod tests {
         run_git(&["add", "flake.nix", "flake.lock"]);
         run_git(&["commit", "-qm", "initial"]);
 
-        let state = preflight(&SystemRunner, repo.path(), true, false).unwrap();
-        let baseline = git::safety_snapshot(&SystemRunner, &state.root).unwrap();
+        let (state, baseline) = preflight(&SystemRunner, repo.path(), true, false).unwrap();
         let state_dir = lock_fixture_directory();
         let system = tempfile::tempdir().unwrap();
         let system_root = fs::canonicalize(system.path()).unwrap();
@@ -2234,7 +2325,9 @@ mod tests {
             ["push", "-u", "origin", "main"],
         )
         .unwrap();
-        preflight(&SystemRunner, &initial.root, true, true).unwrap()
+        preflight(&SystemRunner, &initial.root, true, true)
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -2395,6 +2488,135 @@ mod tests {
     }
 
     #[test]
+    fn dirty_update_preserves_partial_staging_across_resume_and_rejects_drift() {
+        let (repo, state_dir, _system, _, state, _, _, fake, paths, _, new, _) = setup(false);
+        let root = repo.path();
+        let file = root.join("flake.nix");
+        fs::write(&file, "staged").unwrap();
+        git::git_text(&fake, root, ["add", "flake.nix"]).unwrap();
+        fs::write(&file, "working").unwrap();
+        let baseline = git::safety_snapshot(&fake, root).unwrap();
+        let source = nix::materialize_working(&fake, root, &baseline).unwrap();
+        let candidate = nix::resolve(&fake, source, &[]).unwrap();
+        let cli = Cli::try_parse_from(["nixos-update"]).unwrap();
+        let active = state_dir.path().join("active");
+        crate::transaction::fail_next_write_of(Phase::Completed);
+        assert!(
+            run_update(
+                &fake, &cli, &state, &baseline, &candidate, "host", &paths, &active
+            )
+            .is_err()
+        );
+        let store = JournalStore::new(&active);
+        let journal = store.load().unwrap();
+        assert_eq!(journal.phase, Phase::Activated);
+        assert!(journal.flags.no_commit);
+        assert_eq!(journal.source.as_ref(), Some(&baseline.source));
+        fs::write(&file, "changed").unwrap();
+        assert!(git::preflight_resume(&fake, root, &journal).is_err());
+        fs::write(&file, "working").unwrap();
+        git::git_text(&fake, root, ["add", "flake.nix"]).unwrap();
+        assert!(git::preflight_resume(&fake, root, &journal).is_err());
+        fs::write(&file, "staged").unwrap();
+        git::git_text(&fake, root, ["add", "flake.nix"]).unwrap();
+        fs::write(&file, "working").unwrap();
+        let recovered = git::preflight_resume(&fake, root, &journal).unwrap();
+        let message = resume(&fake, &store, &recovered, &paths).unwrap();
+        assert!(message.contains("Automatic commit skipped"));
+        assert_eq!(fs::canonicalize(&paths.current_system).unwrap(), new);
+        let after = git::safety_snapshot(&fake, root).unwrap();
+        assert_eq!(after.head, baseline.head);
+        assert_eq!(after.index_hash, baseline.index_hash);
+        assert_eq!(after.source.digest, baseline.source.digest);
+        assert_eq!(fs::read(root.join("flake.lock")).unwrap(), fake.candidate);
+        assert_eq!(
+            git::git_text(&fake, root, ["show", ":flake.nix"]).unwrap(),
+            "staged"
+        );
+        assert_eq!(fs::read(file).unwrap(), b"working");
+        assert_eq!(
+            fake.calls
+                .borrow()
+                .iter()
+                .filter(|c| c.program == "sudo")
+                .count(),
+            1
+        );
+        assert!(!fake.calls.borrow().iter().any(|c| c.program == "git"
+            && matches!(c.args[0].to_str(), Some("commit" | "push" | "ls-remote"))));
+    }
+
+    #[test]
+    fn user_managed_lock_activates_without_refresh_or_replacement() {
+        let (repo, state_dir, _system, _, state, _, _, fake, paths, _, new, original) =
+            setup(false);
+        let root = repo.path();
+        let lock = root.join("flake.lock");
+        fs::write(&lock, &fake.candidate).unwrap();
+        git::git_text(&fake, root, ["add", "flake.lock"]).unwrap();
+        // Working bytes equal HEAD, but the index holds a distinct lock.
+        fs::write(&lock, original).unwrap();
+        let identity = FileIdentity::from(&fs::metadata(&lock).unwrap());
+        let baseline = git::safety_snapshot(&fake, root).unwrap();
+        assert!(baseline.source.lock_dirty);
+        fake.calls.borrow_mut().clear();
+        let source = nix::materialize_working(&fake, root, &baseline).unwrap();
+        let candidate = nix::resolve(&fake, source, &[]).unwrap();
+        let cli = Cli::try_parse_from(["nixos-update"]).unwrap();
+        let active = state_dir.path().join("active");
+        run_update(
+            &fake, &cli, &state, &baseline, &candidate, "host", &paths, &active,
+        )
+        .unwrap();
+        assert_eq!(fs::canonicalize(&paths.current_system).unwrap(), new);
+        assert_eq!(git::safety_snapshot(&fake, root).unwrap(), baseline);
+        assert_eq!(FileIdentity::from(&fs::metadata(&lock).unwrap()), identity);
+        assert!(
+            !fake
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| c.program == "nix" && c.args[0] == "flake")
+        );
+    }
+
+    #[test]
+    fn dirty_failures_preserve_configuration_and_index() {
+        for fail_build in [true, false] {
+            let (repo, state_dir, _system, _, state, _, _, fake, paths, _, _, original) =
+                setup(fail_build);
+            let root = repo.path();
+            fs::write(root.join("flake.nix"), "local").unwrap();
+            git::git_text(&fake, root, ["add", "flake.nix"]).unwrap();
+            let baseline = git::safety_snapshot(&fake, root).unwrap();
+            let source = nix::materialize_working(&fake, root, &baseline).unwrap();
+            let candidate = nix::resolve(&fake, source, &[]).unwrap();
+            fake.fail_activation.set(true);
+            let cli = Cli::try_parse_from(["nixos-update"]).unwrap();
+            let active = state_dir.path().join("active");
+            let err = run_update(
+                &fake, &cli, &state, &baseline, &candidate, "host", &paths, &active,
+            )
+            .unwrap_err();
+            assert_eq!(err.exit_code(), if fail_build { 5 } else { 6 });
+            let after = git::safety_snapshot(&fake, root).unwrap();
+            assert_eq!(after.index_hash, baseline.index_hash);
+            assert_eq!(after.head, baseline.head);
+            assert_eq!(after.source.digest, baseline.source.digest);
+            if fail_build {
+                assert_eq!(after, baseline);
+                assert!(!active.exists());
+            } else {
+                let store = JournalStore::new(&active);
+                assert_eq!(fs::read(store.original_lock_path()).unwrap(), original);
+                assert_eq!(fs::read(root.join("flake.lock")).unwrap(), fake.candidate);
+                assert!(store.load().unwrap().flags.no_commit);
+                assert!(resume(&fake, &store, &state, &paths).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn configuration_only_resumes_verified_activation_and_preserves_existing_commit() {
         let (repo, state_dir, _system, _, state, _, _, mut fake, paths, _, new, original) =
             setup(false);
@@ -2488,8 +2710,7 @@ mod tests {
     fn default_update_commits_locally_without_an_upstream() {
         let (repo, state_dir, _system, _, _, _, candidate, fake, paths, _, new, _) = setup(false);
         let cli = Cli::try_parse_from(["nixos-update", "--host", "host"]).unwrap();
-        let state = preflight(&SystemRunner, repo.path(), true, cli.pushes()).unwrap();
-        let baseline = git::safety_snapshot(&SystemRunner, &state.root).unwrap();
+        let (state, baseline) = preflight(&SystemRunner, repo.path(), true, cli.pushes()).unwrap();
         let active = state_dir.path().join("active");
         let message = run_update(
             &fake, &cli, &state, &baseline, &candidate, "host", &paths, &active,
@@ -2640,6 +2861,9 @@ mod tests {
             .create(
                 JournalStart {
                     checkout_staging: false,
+                    source: git::safety_snapshot(&SystemRunner, &state.root)
+                        .unwrap()
+                        .source,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -2714,6 +2938,9 @@ mod tests {
             .create(
                 JournalStart {
                     checkout_staging: false,
+                    source: git::safety_snapshot(&SystemRunner, &state.root)
+                        .unwrap()
+                        .source,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -2753,7 +2980,7 @@ mod tests {
         );
 
         for result in [
-            preflight(&SystemRunner, &state.root, true, false),
+            preflight(&SystemRunner, &state.root, true, false).map(|(state, _)| state),
             git::preflight_resume(&SystemRunner, &state.root, &journal),
         ] {
             assert!(
@@ -2786,6 +3013,9 @@ mod tests {
             .create(
                 JournalStart {
                     checkout_staging: false,
+                    source: git::safety_snapshot(&SystemRunner, &state.root)
+                        .unwrap()
+                        .source,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -2841,6 +3071,9 @@ mod tests {
             .create(
                 JournalStart {
                     checkout_staging: false,
+                    source: git::safety_snapshot(&SystemRunner, &state.root)
+                        .unwrap()
+                        .source,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -3012,8 +3245,7 @@ mod tests {
             &["remote", "add", "team/origin", bare.to_str().unwrap()],
         );
         git_cmd(repo.path(), &["push", "-u", "team/origin", "main"]);
-        let state = preflight(&SystemRunner, repo.path(), true, true).unwrap();
-        let baseline = git::safety_snapshot(&SystemRunner, repo.path()).unwrap();
+        let (state, baseline) = preflight(&SystemRunner, repo.path(), true, true).unwrap();
         fake.fail_commit.set(true);
         fake.commit_then_fail.set(true);
         let cli = Cli::try_parse_from([
@@ -3216,8 +3448,7 @@ mod tests {
         git(repo.path(), &["config", "push.followTags", "true"]);
         git(repo.path(), &["tag", "-am", "local tag", "local-only"]);
 
-        let state = preflight(&SystemRunner, repo.path(), true, true).unwrap();
-        let baseline = git::safety_snapshot(&SystemRunner, &state.root).unwrap();
+        let (state, baseline) = preflight(&SystemRunner, repo.path(), true, true).unwrap();
         let cli = Cli::try_parse_from([
             "nixos-update",
             "--flake",
@@ -3321,8 +3552,7 @@ mod tests {
             &["remote", "add", "team/origin", bare.to_str().unwrap()],
         );
         git_cmd(repo.path(), &["push", "-u", "team/origin", "main"]);
-        let state = preflight(&SystemRunner, repo.path(), true, true).unwrap();
-        let baseline = git::safety_snapshot(&SystemRunner, &state.root).unwrap();
+        let (state, baseline) = preflight(&SystemRunner, repo.path(), true, true).unwrap();
         let cli = Cli::try_parse_from([
             "nixos-update",
             "--flake",
@@ -3419,6 +3649,9 @@ mod tests {
             .create(
                 JournalStart {
                     checkout_staging: false,
+                    source: git::safety_snapshot(&SystemRunner, &state.root)
+                        .unwrap()
+                        .source,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -3564,6 +3797,9 @@ mod tests {
             .create(
                 JournalStart {
                     checkout_staging: false,
+                    source: git::safety_snapshot(&SystemRunner, &state.root)
+                        .unwrap()
+                        .source,
                     operation: Operation::ActivateLocal,
                     repository: state.root.clone(),
                     original_head: state.head.clone(),
@@ -3739,8 +3975,7 @@ mod tests {
                 &["remote", "add", "origin", receiver.path().to_str().unwrap()],
             );
             git(repo.path(), &["push", "-qu", "-u", "origin", "main"]);
-            let state = preflight(&SystemRunner, repo.path(), true, true).unwrap();
-            let baseline = git::safety_snapshot(&SystemRunner, repo.path()).unwrap();
+            let (state, baseline) = preflight(&SystemRunner, repo.path(), true, true).unwrap();
             let cli = Cli::try_parse_from(["nixos-update", "--host", "host", "--push"]).unwrap();
             fake.lose_push_result.set(true);
             fake.push_leaves_descendants.set(descendants);
@@ -3948,8 +4183,7 @@ mod tests {
                 ["push", "-qu", "-u", "origin", "main"],
             )
             .unwrap();
-            let state = preflight(&SystemRunner, repo.path(), true, true).unwrap();
-            let baseline = git::safety_snapshot(&SystemRunner, repo.path()).unwrap();
+            let (state, baseline) = preflight(&SystemRunner, repo.path(), true, true).unwrap();
             let cli = Cli::try_parse_from(["nixos-update", "--host", "host", "--push"]).unwrap();
             let store = JournalStore::new(state_dir.path().join("active"));
             let live = repo.path().join("flake.lock");

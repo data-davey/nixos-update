@@ -4,7 +4,7 @@
 
 ## Scope
 
-Local activation runs on a NixOS machine with a clean, writable,
+Local activation runs on a NixOS machine with a writable,
 Git-managed flake configuration. Discovery, build-only and publication can
 run on a Linux coordinator with Nix and Git. Run as an
 ordinary user. System activation uses the installed `nixos-rebuild` and sudo.
@@ -17,7 +17,7 @@ before performing a real update.
 
 ## Supported checkouts and systems
 
-- Use a clean, full Git checkout with tracked regular `flake.nix` and
+- Use a full Git checkout with tracked regular `flake.nix` and
   `flake.lock` at the repository root. Updates require a checked-out branch.
   The lock graph must be version 7. Mutable local inputs are unsupported.
   Locked paths directly in `/nix/store` are supported.
@@ -57,7 +57,21 @@ before performing a real update.
 
 ## Safeguards and failure handling
 
-A configuration-only update holds both updater locks and verifies the original HEAD, index, clean worktree, lock bytes and inode across activation. It roots the selected closure before switching. With `--push`, the configured upstream must already point to the starting HEAD and is checked again before completion. An unrelated local commit ahead of the upstream still fails push preflight.
+Local changes are supported. The updater checks the branch, base HEAD,
+logical index, tracked paths, executable bits and working bytes against the
+starting snapshot. It checks lock bytes, metadata and identity separately.
+Changing an already modified file or staging a change during the transaction
+can stop it. Untracked files are excluded. Use `git add` for new modules.
+The working source must be readable through Linux `openat2` without traversing
+symlinks. Unresolved conflicts and in-progress Git operations remain unsafe.
+
+A configuration-only update holds both updater locks and leaves the lock
+inode intact. Local lock edits disable refresh, and tracked edits disable
+automatic commits. A clean tracked start permits a lock-only commit after
+verification. Local updates require no upstream. Both publication and explicit
+push reject tracked edits. Push requires the upstream tip to match the starting
+HEAD even if the local branch is ahead. Configuration-only push verifies that
+existing commit again before completion.
 
 Candidate builds precede installation of the live lock. Activation checks the switch result, boot identity and both system links. Publication validates selected outputs at the clean commit. Push is non-forced and bound to the configured destination. See [transaction evidence and verification](architecture.md#transaction-evidence-and-verification) for details.
 

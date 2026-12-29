@@ -525,6 +525,7 @@ case "$stage" in
         printf 'update\n' >> "$FIXTURE/calls"
         if [ "$SCENARIO" = unchanged ]; then
             cp flake.lock "$5"
+            sha256sum "$5" | cut -d ' ' -f1 > "$FIXTURE/digest"
         else
             cat > "$5" <<'LOCK'
 {"version":7,"root":"root","nodes":{"root":{"inputs":{"deps":"deps"}},"deps":{"locked":{"rev":"123456789abc"}}}}
@@ -543,7 +544,12 @@ LOCK
         esac
         if [ "$stage" = eval ] && ! grep -q 123456789abc flake.lock; then
             printf 'list\n' >> "$FIXTURE/calls"
-            printf '["web","base"]\n'
+            if [ "$SCENARIO" = unchanged ]; then
+                test "$(cat flake.nix)" = local
+                printf '["web","db.prod"]\n'
+            else
+                printf '["web","base"]\n'
+            fi
             exit 0
         fi
         test "$(pwd -P)" = "$(cat "$FIXTURE/source")"
@@ -742,6 +748,26 @@ esac
     assert!(forced.stderr.contains(&0x1b));
     assert!(!forced.stderr.contains(&b'\r'));
     assert!(String::from_utf8_lossy(&forced.stdout).contains("Unchanged"));
+    fs::write(repo.join("flake.nix"), "local").unwrap();
+    let (dirty, calls) = cli(&["--build-only", "--all-hosts"], "unchanged");
+    assert!(dirty.status.success(), "{dirty:?}");
+    assert_eq!(
+        calls,
+        "update\nlist\nbuild db.prod\nverify\nbuild web\nverify\n"
+    );
+    assert!(!String::from_utf8_lossy(&dirty.stderr).contains("Warning"));
+    for args in [&["--publish", "--host", "web"][..], &["--push"]] {
+        let (rejected, calls) = cli(args, "normal");
+        assert_eq!(rejected.status.code(), Some(3), "{rejected:?}");
+        assert!(calls.is_empty());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("cannot publish"));
+    }
+    let (preview, _) = cli(&["--dry-run", "--host", "web"], "normal");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("leave flake.lock uncommitted"));
+    fs::write(repo.join("extra.nix"), "excluded").unwrap();
+    let (checked, _) = cli(&["--check"], "unchanged");
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("git add"));
+    assert!(checked.status.success());
 }
 
 #[test]
@@ -839,6 +865,57 @@ esac
     assert!(commands.git(&repo, &["remote"]).is_empty());
     assert_eq!(profile_paths.map(|path| fs::read_link(path).ok()), profiles);
     assert!(!state.join("nixos-update/active").exists());
+}
+
+#[test]
+fn modified_lock_is_preserved_and_never_reported_as_current() {
+    if rerun_unprivileged("modified_lock_is_preserved_and_never_reported_as_current") {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let repo = root.join("checkout");
+    fs::create_dir(&repo).unwrap();
+    let commands = FixtureCommands::new(root);
+    commands.initialize_checkout(&repo);
+    let nix = commands.bin.join("nix");
+    fs::write(&nix, "#!/bin/sh\ntouch \"$HOME/ran-nix\"\nexit 91\n").unwrap();
+    fs::set_permissions(&nix, fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = repo.join("flake.lock");
+    let check = |args: &[&str]| {
+        commands
+            .updater()
+            .arg("--flake")
+            .arg(&repo)
+            .arg("--check")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(&lock, format!("{LOCK} ")).unwrap();
+    for phase in ["unstaged", "staged", "partial"] {
+        if phase == "staged" {
+            commands.git(&repo, &["add", "flake.lock"]);
+        }
+        if phase == "partial" {
+            fs::write(&lock, format!("{LOCK}  ")).unwrap();
+        }
+        let index = fs::read(repo.join(".git/index")).unwrap();
+        let bytes = fs::read(&lock).unwrap();
+        let result = check(&[]);
+        assert!(result.status.success(), "{result:?}");
+        let report = String::from_utf8_lossy(&result.stdout);
+        assert!(report.contains("refresh skipped") && !report.contains("no changes"));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("inputs unchanged"));
+        let selected = check(&["--input", "deps"]);
+        assert_eq!(selected.status.code(), Some(4));
+        assert!(String::from_utf8_lossy(&selected.stderr).contains("Reconcile the lock"));
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+        assert_eq!(fs::read(&lock).unwrap(), bytes);
+    }
+    fs::write(&lock, "invalid").unwrap();
+    assert_eq!(check(&[]).status.code(), Some(4));
+    assert!(!commands.home.join("ran-nix").exists());
 }
 
 #[test]

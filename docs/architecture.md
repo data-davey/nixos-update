@@ -43,23 +43,41 @@ does not automatically reconcile the lock file or Git history.
 
 ```mermaid
 flowchart TD
-    A[Validate configuration and Git state] --> B[Resolve new inputs privately]
+    A[Snapshot tracked working configuration] --> Q{Lock already edited?}
+    Q -- Yes, local update --> N
+    Q -- Yes, build-only --> E
+    Q -- No --> B[Resolve new inputs privately]
     B --> C{Inputs changed?}
     C -- No, local update --> N[Evaluate selected host toplevel output path]
     N -- Already deployed --> D[Report current deployment]
-    N -- Different --> O[Build, root, switch and verify existing revision]
+    N -- Different --> O[Build, root, switch and verify working configuration]
+    C -- No, build-only with edits --> E
     C -- No, other modes --> P[Report input result]
     C -- Yes --> E[Build and verify selected candidate outputs]
     E --> F{Mode}
     F -- Build-only --> G[Report verified hosts]
     F -- Local update --> H[Install lock and switch if closure differs]
     H --> I[Verify activation]
-    I --> J[Commit lock by default]
+    I --> J[Commit lock only if eligible]
     F -- Publish --> K[Install and commit lock]
     K --> L[Validate selected hosts at the exact commit]
     J --> M[Push if requested]
     L --> M
 ```
+
+The live Git index determines which paths belong to the flake. A private
+clone keeps the starting HEAD. For tracked edits, the updater copies only
+present tracked regular files to its empty worktree and populates the private
+index. Each file contributes its path, executable bit, length and working bytes
+to a SHA-256 digest. The physical lock has separate evidence. The logical live
+index has its own digest so staging changes are detected even when the working
+bytes stay the same. Nothing updates the live index during preparation.
+
+The updater checks the private copy against the starting snapshot and
+revalidates the live repository before mutation. Input resolution, discovery,
+evaluation and builds operate on the private source. A previously edited lock
+stays in place and skips refresh. Tracked edits disable automatic commits.
+Untracked files do not participate in the build or block a lock commit.
 
 Local updates evaluate `nixosConfigurations.<host>.config.system.build.toplevel.outPath`
 in the same private Git source and with the same locked evaluation options used
@@ -81,12 +99,11 @@ of these guarantees.
 
 ## Candidate validation and publication
 
-For changed inputs, build-only discovers configuration keys in the private
+For changed inputs or tracked edits, build-only discovers configuration keys in the private
 candidate and verifies the selection before starting any build. Names can
 contain ASCII letters, digits, underscores, dots and hyphens. The command
 reports the hosts it verified and stops at the first failure. Nix chooses
-builders and substitutes using its configuration. An unchanged-input run
-reports the input result without validating any host.
+builders and substitutes using its configuration. A clean unchanged-input run reports the input result without validating any host.
 
 Publication follows the same candidate build process, then installs and
 commits the exact lock. It builds the selected outputs at the clean commit
@@ -118,7 +135,7 @@ the staging file and directory. Both layouts retain `original.lock`,
 Activation verification requires a successful switch exit, the same boot,
 and both `/run/current-system` and `/nix/var/nix/profiles/system` pointing
 to the built closure. Service health and booting a new generation are
-outside that check. After activation, the updater verifies the commit's
+outside that check. When creating a commit, the updater verifies its
 parent, changed path, and lock contents. With `--push`, it uses a non-forced
 push of that commit ID to the full branch ref. The updater checks the upstream
 tip before dispatch and records delivery when Git acknowledges the push or the
