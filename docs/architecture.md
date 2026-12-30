@@ -67,11 +67,17 @@ flowchart TD
 
 The live Git index determines which paths belong to the flake. A private
 clone keeps the starting HEAD. For tracked edits, the updater copies only
-present tracked regular files to its empty worktree and populates the private
-index. Each file contributes its path, executable bit, length and working bytes
-to a SHA-256 digest. The physical lock has separate evidence. The logical live
-index has its own digest so staging changes are detected even when the working
-bytes stay the same. Nothing updates the live index during preparation.
+present tracked regular files to its empty worktree. It imports the recorded
+stage-zero entries into the private index with Git’s status-only mode. This
+preserves Nix revision metadata even when a staged edit is reversed in the
+working tree. Preparation leaves the live index untouched.
+
+Each protected file read feeds the Git blob ID, the SHA-256 snapshot digest
+and any private copy from the same bytes. The source digest covers paths,
+executable bits, lengths and contents. The lock has a separate SHA-256 digest
+and file identity. After reading each file, the updater checks the path again
+without following symlinks and rejects identity or metadata changes. The
+logical index has its own digest to detect staging changes independently.
 
 The updater checks the private copy against the starting snapshot and
 revalidates the live repository before mutation. Input resolution, discovery,

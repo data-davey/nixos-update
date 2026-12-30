@@ -70,25 +70,7 @@ pub fn safety_snapshot<R: CommandRunner>(
     runner: &R,
     root: &Path,
 ) -> Result<SafetySnapshot, PreflightError> {
-    let head = git_text(runner, root, ["rev-parse", "HEAD"])?;
-    let branch = current_branch(runner, root)?;
-    let index = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
-    let source = inspect_source(runner, root, &head, &index, false, None)?;
-    let lock_path = root.join("flake.lock");
-    let metadata = fs::symlink_metadata(&lock_path).map_err(|_| unsupported_source())?;
-    if !metadata.is_file() {
-        return Err(unsupported_source());
-    }
-    let lock = fs::read(lock_path)
-        .map_err(|e| PreflightError::Git(format!("cannot read flake.lock: {e}")))?;
-    Ok(SafetySnapshot {
-        head,
-        branch,
-        index_hash: hash(&index),
-        original_lock_hash: hash(&lock),
-        original_lock_id: FileIdentity::from(&metadata),
-        source,
-    })
+    inspect_source(runner, root, false, None)
 }
 
 pub fn revalidate<R: CommandRunner>(
@@ -594,17 +576,79 @@ pub fn untracked_count<R: CommandRunner>(runner: &R, root: &Path) -> Result<usiz
     .count())
 }
 
+fn open_tracked(directory: &fs::File, name: &str) -> rustix::io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    openat2(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )
+    .map(Into::into)
+}
+
+// Git hashes a framed blob. The journal hashes raw bytes. Feed both and the
+// optional private copy from one descriptor, including for flake.lock.
+fn read_blob<D: Digest>(
+    directory: &fs::File,
+    name: &str,
+    mut file: fs::File,
+    before: &fs::Metadata,
+    digest: &mut Sha256,
+    mut output: Option<&mut dyn io::Write>,
+) -> io::Result<String>
+where
+    sha2::digest::Output<D>: std::fmt::LowerHex,
+{
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    let mut blob = D::new();
+    blob.update(format!("blob {}\0", before.len()));
+    let mut buf = [0; 16384];
+    let mut size = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > before.len() {
+            break;
+        }
+        blob.update(&buf[..n]);
+        digest.update(&buf[..n]);
+        if let Some(out) = &mut output {
+            out.write_all(&buf[..n])?;
+        }
+    }
+    // An atomic save can leave our open inode intact. Resolve the name
+    // again with exactly the same restrictions before accepting its bytes.
+    let after = open_tracked(directory, name)?.metadata()?;
+    if size != before.len()
+        || FileIdentity::from(before) != FileIdentity::from(&after)
+        || before.len() != after.len()
+        || before.mtime() != after.mtime()
+        || before.mtime_nsec() != after.mtime_nsec()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(io::Error::other("tracked file changed while reading"));
+    }
+    Ok(format!("{:x}", blob.finalize()))
+}
+
 // The index identifies eligible paths. Only the working bytes and executable
 // bit of present files enter the source digest. The lock is verified separately.
 fn inspect_source<R: CommandRunner>(
     runner: &R,
     root: &Path,
-    head: &str,
-    entries: &[u8],
     legacy: bool,
-    destination: Option<&Path>,
-) -> Result<SourceState, PreflightError> {
+    destination: Option<(&Path, &Path)>,
+) -> Result<SafetySnapshot, PreflightError> {
     verify_git_directory(runner, root)?;
+    let head = git_text(runner, root, ["rev-parse", "HEAD"])?;
+    let branch = current_branch(runner, root)?;
+    let entries = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
     // Even an untracked attributes file can change how Git commits the lock.
     if !matches!(root.join(".gitattributes").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
     {
@@ -679,14 +723,16 @@ fn inspect_source<R: CommandRunner>(
             "--no-renames",
             "--name-only",
             "-z",
-            head,
+            &head,
             "--",
         ],
     )?;
     let mut tracked_dirty = !staged.is_empty();
     let mut lock_dirty = staged.split(|b| *b == 0).any(|name| name == b"flake.lock");
     let mut digest = Sha256::new();
-    let mut required = 0;
+    let mut lock_digest = Sha256::new();
+    let mut lock_id = None;
+    let mut has_flake = false;
     let directory = fs::File::open(root).map_err(|_| unsupported_source())?;
     for entry in entries.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         let entry = std::str::from_utf8(entry).map_err(|_| unsupported_source())?;
@@ -702,16 +748,9 @@ fn inspect_source<R: CommandRunner>(
         {
             return Err(unsupported_source());
         }
-        use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
         use std::os::unix::fs::PermissionsExt;
-        let mut file: fs::File = match openat2(
-            &directory,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        ) {
-            Ok(fd) => fd.into(),
+        let file = match open_tracked(&directory, name) {
+            Ok(file) => file,
             Err(rustix::io::Errno::NOENT)
                 if !legacy && !matches!(name, "flake.lock" | "flake.nix") =>
             {
@@ -724,23 +763,19 @@ fn inspect_source<R: CommandRunner>(
         if !metadata.is_file() {
             return Err(unsupported_source());
         }
-        required += usize::from(matches!(name, "flake.nix" | "flake.lock"));
+        has_flake |= name == "flake.nix";
         let executable = metadata.permissions().mode() & 0o100 != 0;
-        let changed = executable != (mode == "100755")
-            || git_text(runner, root, ["hash-object", "--no-filters", "--", name])? != oid;
-        if legacy && changed && (name != "flake.lock" || executable != (mode == "100755")) {
-            return Err(PreflightError::Dirty);
-        }
-        tracked_dirty |= changed;
-        if name == "flake.lock" {
-            lock_dirty |= changed;
+        let target_digest = if name == "flake.lock" {
+            lock_id = Some(FileIdentity::from(&metadata));
+            &mut lock_digest
         } else {
             digest.update((name.len() as u64).to_be_bytes());
             digest.update(name.as_bytes());
             digest.update([executable as u8]);
             digest.update(metadata.len().to_be_bytes());
-        }
-        let mut output = if let Some(dest) = destination {
+            &mut digest
+        };
+        let mut output = if let Some((dest, _)) = destination {
             let path = dest.join(name);
             fs::create_dir_all(path.parent().unwrap()).map_err(|_| unsupported_source())?;
             let out = fs::File::create_new(path).map_err(|_| unsupported_source())?;
@@ -754,33 +789,47 @@ fn inspect_source<R: CommandRunner>(
         } else {
             None
         };
-        use std::io::{Read, Write};
-        let mut buf = [0; 16384];
-        let mut size = 0;
-        loop {
-            let n = file.read(&mut buf).map_err(|_| unsupported_source())?;
-            if n == 0 {
-                break;
-            }
-            if name != "flake.lock" {
-                digest.update(&buf[..n]);
-            }
-            if let Some(out) = &mut output {
-                out.write_all(&buf[..n]).map_err(|_| unsupported_source())?;
-            }
-            size += n as u64;
+        let read = match oid.len() {
+            40 => read_blob::<sha1::Sha1>,
+            64 => read_blob::<Sha256>,
+            _ => return Err(unsupported_source()),
+        };
+        let actual = read(
+            &directory,
+            name,
+            file,
+            &metadata,
+            target_digest,
+            output.as_mut().map(|out| out as &mut dyn io::Write),
+        )
+        .map_err(|e| PreflightError::Git(format!("cannot snapshot tracked file: {e}")))?;
+        let mode_changed = executable != (mode == "100755");
+        let changed = mode_changed || actual != oid;
+        if legacy && (mode_changed || changed && name != "flake.lock") {
+            return Err(PreflightError::Dirty);
         }
-        if size != metadata.len() {
-            return Err(unsupported_source());
+        tracked_dirty |= changed;
+        if name == "flake.lock" {
+            lock_dirty |= changed;
         }
     }
-    if required != 2 {
+    if !has_flake {
         return Err(unsupported_source());
     }
-    Ok(SourceState {
-        digest: format!("{:x}", digest.finalize()),
-        tracked_dirty,
-        lock_dirty,
+    if let Some((_, index_info)) = destination {
+        fs::write(index_info, &entries).map_err(|e| PreflightError::Git(e.to_string()))?;
+    }
+    Ok(SafetySnapshot {
+        head,
+        branch,
+        index_hash: hash(&entries),
+        original_lock_hash: format!("{:x}", lock_digest.finalize()),
+        original_lock_id: lock_id.ok_or_else(unsupported_source)?,
+        source: SourceState {
+            digest: format!("{:x}", digest.finalize()),
+            tracked_dirty,
+            lock_dirty,
+        },
     })
 }
 
@@ -811,8 +860,7 @@ pub fn legacy_source<R: CommandRunner>(
     if status != expected {
         return Err(PreflightError::Dirty);
     }
-    let entries = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
-    let source = inspect_source(runner, root, "HEAD", &entries, true, None)?;
+    let source = inspect_source(runner, root, true, None)?.source;
     if source.tracked_dirty != installed {
         return Err(PreflightError::Dirty);
     }
@@ -824,18 +872,9 @@ pub fn copy_working_source<R: CommandRunner>(
     root: &Path,
     baseline: &SafetySnapshot,
     destination: &Path,
+    index_info: &Path,
 ) -> Result<(), RevalidationError> {
-    let index = git_bytes(runner, root, ["ls-files", "--stage", "-z"])?;
-    if hash(&index) != baseline.index_hash
-        || inspect_source(
-            runner,
-            root,
-            &baseline.head,
-            &index,
-            false,
-            Some(destination),
-        )? != baseline.source
-    {
+    if &inspect_source(runner, root, false, Some((destination, index_info)))? != baseline {
         return Err(RevalidationError::Conflict);
     }
     revalidate(runner, root, baseline, &baseline.original_lock_hash, false)
@@ -845,6 +884,103 @@ pub fn copy_working_source<R: CommandRunner>(
 mod tests {
     use super::*;
     use crate::command::{CommandOutput, SystemRunner};
+
+    #[test]
+    fn concurrent_replacement_rewrite_and_symlink_swap_abort_snapshot() {
+        use std::os::unix::fs::symlink;
+        // The private-copy write happens between reads. Mutate synchronously
+        // here so the test needs neither sleeps nor a racing background thread.
+        struct OnWrite<F>(Option<F>);
+        impl<F: FnOnce()> io::Write for OnWrite<F> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(change) = self.0.take() {
+                    change();
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for change in ["replace", "rewrite", "symlink", "parent"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let dir = fs::File::open(root).unwrap();
+            fs::create_dir(root.join("modules")).unwrap();
+            let name = if change == "parent" {
+                "modules/item.nix"
+            } else {
+                "flake.lock"
+            };
+            let path = root.join(name);
+            let replacement = root.join("replacement");
+            fs::write(&path, [1; 32768]).unwrap();
+            fs::write(&replacement, [2; 32768]).unwrap();
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            let file = open_tracked(&dir, name).unwrap();
+            let before = file.metadata().unwrap();
+            let mut writer = OnWrite(Some(|| match change {
+                "replace" => fs::rename(&replacement, &path).unwrap(),
+                "rewrite" => fs::write(&path, [2; 32768]).unwrap(),
+                "symlink" => {
+                    fs::rename(&path, root.join("saved")).unwrap();
+                    symlink("saved", &path).unwrap();
+                }
+                "parent" => {
+                    fs::rename(root.join("modules"), root.join("saved")).unwrap();
+                    symlink("saved", root.join("modules")).unwrap();
+                }
+                _ => unreachable!(),
+            }));
+            let result = read_blob::<sha1::Sha1>(
+                &dir,
+                name,
+                file,
+                &before,
+                &mut Sha256::new(),
+                Some(&mut writer),
+            );
+            assert!(writer.0.is_none());
+            assert!(result.is_err(), "accepted {change}");
+        }
+    }
+
+    #[test]
+    fn blob_identity_and_raw_digest_match_git_and_copied_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = fs::File::open(root).unwrap();
+        for bytes in [vec![], b"a\0b\n".to_vec(), vec![0xff; 32769]] {
+            fs::write(root.join("file"), &bytes).unwrap();
+            let file = open_tracked(&dir, "file").unwrap();
+            let before = file.metadata().unwrap();
+            let mut digest = Sha256::new();
+            let mut copied = Vec::new();
+            let oid = read_blob::<sha1::Sha1>(
+                &dir,
+                "file",
+                file,
+                &before,
+                &mut digest,
+                Some(&mut copied),
+            )
+            .unwrap();
+            assert_eq!(
+                oid,
+                git_text(
+                    &SystemRunner,
+                    root,
+                    ["hash-object", "--no-filters", "--", "file"]
+                )
+                .unwrap()
+            );
+            assert_eq!(format!("{:x}", digest.finalize()), hash(&bytes));
+            assert_eq!(copied, bytes);
+        }
+    }
 
     #[test]
     fn transport_diagnostics_only_include_known_stderr_fragments() {

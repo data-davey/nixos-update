@@ -369,8 +369,14 @@ fn prepare<R: CommandRunner>(
             // Start with an empty worktree. Only validated tracked files are
             // copied, including newly added files ignored by current rules.
             run(private().args(["update-ref", "--no-deref", "HEAD", head]))?;
-            git::copy_working_source(runner, flake, start, &source).map_err(io::Error::other)?;
-            run(private().args(["add", "--force", "--all", "--", "."]))?;
+            // Restaging the working bytes would hide index-only changes
+            // from Nix when the working bytes happen to equal HEAD.
+            let index_info = temp.path().join("index-info");
+            git::copy_working_source(runner, flake, start, &source, &index_info)
+                .map_err(io::Error::other)?;
+            run(private()
+                .args(["update-index", "--info-only", "-z", "--index-info"])
+                .stdin_file(index_info))?;
         } else {
             run(private().args(["checkout", "--detach", head]))?;
         }
@@ -378,7 +384,8 @@ fn prepare<R: CommandRunner>(
         if snapshot.head != head
             || snapshot.branch.is_some()
             || baseline.is_some_and(|start| {
-                snapshot.source.digest != start.source.digest
+                snapshot.source != start.source
+                    || snapshot.index_hash != start.index_hash
                     || (snapshot.original_lock_id.mode ^ start.original_lock_id.mode) & 0o100 != 0
                     || snapshot.original_lock_hash != start.original_lock_hash
             })
@@ -684,6 +691,7 @@ mod tests {
         let runner = crate::command::SystemRunner;
         let baseline = git::safety_snapshot(&runner, repo).unwrap();
         let source = materialize_working(&runner, repo, &baseline).unwrap();
+        assert_eq!(source.snapshot.index_hash, baseline.index_hash);
         assert_eq!(fs::read(source.path.join("new.nix")).unwrap(), b"working");
         assert_eq!(fs::read(source.path.join("flake.nix")).unwrap(), b"edited");
         assert_ne!(
@@ -963,7 +971,32 @@ mod tests {
         fs::create_dir(&repo).unwrap();
         fs::write(
             repo.join("flake.nix"),
-            r#"{ outputs = { self }: { proof = "old"; }; }"#,
+            r#"{
+          outputs = { self }: let
+            value = import ./tracked.nix;
+            added = if builtins.pathExists ./module.nix then import ./module.nix else null;
+            revision = self.rev or self.dirtyRev;
+          in {
+            proof = {
+              inherit value added;
+              rev = self.rev or null;
+              shortRev = self.shortRev or null;
+              dirty = self.dirtyRev or null;
+              dirtyShort = self.dirtyShortRev or null;
+              count = self.revCount or null;
+              modified = self.lastModified or null;
+              extra = builtins.pathExists ./extra;
+              source = self.narHash;
+              drvPath = (builtins.derivation {
+                name = "working-source";
+                system = "x86_64-linux";
+                builder = "/bin/false";
+                inherit revision;
+                config = builtins.toJSON { inherit value added; };
+              }).drvPath;
+            };
+          };
+        }"#,
         )
         .unwrap();
         fs::write(
@@ -972,18 +1005,12 @@ mod tests {
         )
         .unwrap();
         commit_fixture(&repo);
-        fs::write(
-            repo.join("flake.nix"),
-            r#"{ outputs = { self }: {
-            proof = { value = import ./module.nix; dirty = self.dirtyRev or null;
-                      extra = builtins.pathExists ./extra; source = self.narHash; };
-            nixosConfigurations.new = {};
-        }; }"#,
-        )
-        .unwrap();
+        let tracked = repo.join("tracked.nix");
+        fs::write(&tracked, "0").unwrap();
+        git(&repo, &["add", "tracked.nix"]);
+        git(&repo, &["commit", "-qm", "tracked module"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
         fs::write(repo.join("extra"), "excluded").unwrap();
-        fs::write(repo.join("module.nix"), "1").unwrap();
-        git(&repo, &["add", "module.nix"]);
         let runner = crate::command::SystemRunner;
         let eval = |path: &Path| {
             let result = runner
@@ -1013,16 +1040,46 @@ mod tests {
             );
             serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
         };
-        for value in [1, 2] {
-            fs::write(repo.join("module.nix"), value.to_string()).unwrap();
+        let check = |case: &str, value: i32, added: Option<i32>| {
             let baseline = git::safety_snapshot(&runner, &repo).unwrap();
             let source = materialize_working(&runner, &repo, &baseline).unwrap();
             let proof = eval(&source.path);
-            assert_eq!(proof, eval(&repo));
+            assert_eq!(proof, eval(&repo), "{case}");
             assert_eq!(proof["value"], value);
+            assert_eq!(proof["added"], serde_json::json!(added));
             assert_eq!(proof["extra"], false);
-            assert!(proof["dirty"].is_string());
-        }
+            assert!(proof["source"].is_string() && proof["modified"].is_number());
+            assert_eq!(git::safety_snapshot(&runner, &repo).unwrap(), baseline);
+            proof
+        };
+        let clean = check("clean", 0, None);
+        assert_eq!(clean["rev"], head);
+        assert!(clean["dirty"].is_null());
+        fs::write(&tracked, "1").unwrap();
+        git(&repo, &["add", "tracked.nix"]);
+        let staged = check("staged tracked edit", 1, None);
+        assert!(staged["rev"].is_null());
+        assert_eq!(staged["dirty"], format!("{head}-dirty"));
+        fs::write(&tracked, "2").unwrap();
+        let partial = check("partially staged tracked file", 2, None);
+        assert_eq!(git(&repo, &["show", ":tracked.nix"]), "1");
+        assert_ne!(staged["drvPath"], partial["drvPath"]);
+        fs::write(&tracked, "0").unwrap();
+        check("working bytes restored with a staged edit", 0, None);
+        git(&repo, &["add", "tracked.nix"]);
+        fs::write(repo.join("module.nix"), "3").unwrap();
+        assert_eq!(check("untracked addition", 0, None), clean);
+        git(&repo, &["add", "module.nix"]);
+        let added = check("staged addition only", 0, Some(3));
+        assert_eq!(added["dirty"], staged["dirty"]);
+        fs::write(repo.join("module.nix"), "4").unwrap();
+        let edited = check("partially staged addition", 0, Some(4));
+        assert_ne!(edited["drvPath"], added["drvPath"]);
+        assert_eq!(git(&repo, &["show", ":module.nix"]), "3");
+        git(&repo, &["commit", "-qam", "commit identical working bytes"]);
+        let committed = check("same bytes at clean revision", 0, Some(4));
+        assert_eq!(edited["source"], committed["source"]);
+        assert_ne!(edited["drvPath"], committed["drvPath"]);
     }
 
     #[test]
