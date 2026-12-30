@@ -34,6 +34,10 @@ pub enum CandidateError {
     Update { status: String, stderr: String },
     #[error("Nix command could not be started: {0}")]
     Spawn(String),
+    #[error(
+        "cannot refresh selected inputs while flake.lock has local changes. Reconcile the lock first or omit --input to use it as-is"
+    )]
+    ProtectedLock,
     #[error("unknown or unsupported input selector")]
     Selector,
     #[error(transparent)]
@@ -90,11 +94,15 @@ impl Candidate {
         Ok(())
     }
 
-    pub fn list_hosts<R: CommandRunner>(&self, runner: &R) -> Result<Vec<String>, DiscoveryError> {
+    fn verify_source<R: CommandRunner>(&self, runner: &R) -> io::Result<()> {
         self.source.verify(runner, true)?;
-        self.check_lock()?;
+        self.check_lock()
+    }
+
+    pub fn list_hosts<R: CommandRunner>(&self, runner: &R) -> Result<Vec<String>, DiscoveryError> {
+        self.verify_source(runner)?;
         let hosts = eval_host_names(runner, &git_flake_ref(&self.source.path), &self.source.path)?;
-        self.check_lock()?;
+        self.verify_source(runner)?;
         Ok(hosts)
     }
 
@@ -108,22 +116,33 @@ impl Candidate {
 pub struct PreparedSource {
     _temp: TempDir,
     path: PathBuf,
-    head: String,
+    snapshot: git::SafetySnapshot,
+    protected_lock: bool,
 }
 
 impl PreparedSource {
     fn verify<R: CommandRunner>(&self, runner: &R, allow_lock: bool) -> io::Result<()> {
-        git::verify_private_source(runner, &self.path, &self.head, allow_lock).map_err(|error| {
-            io::Error::other(format!(
-                "private checkout does not match recorded Git commit {}: {error}",
-                self.head
-            ))
-        })
+        let actual = git::safety_snapshot(runner, &self.path).map_err(io::Error::other)?;
+        if actual.head != self.snapshot.head
+            || actual.branch != self.snapshot.branch
+            || actual.index_hash != self.snapshot.index_hash
+            || actual.original_lock_id != self.snapshot.original_lock_id
+            || actual.source.digest != self.snapshot.source.digest
+            || (!allow_lock && actual.original_lock_hash != self.snapshot.original_lock_hash)
+        {
+            return Err(io::Error::other(
+                "private source changed during preparation",
+            ));
+        }
+        Ok(())
     }
 
     pub fn list_hosts<R: CommandRunner>(&self, runner: &R) -> Result<Vec<String>, DiscoveryError> {
+        self.verify(runner, false)?;
         LockGraph::read(&self.path.join("flake.lock"))?.validate_snapshot_inputs()?;
-        eval_host_names(runner, &git_flake_ref(&self.path), &self.path)
+        let hosts = eval_host_names(runner, &git_flake_ref(&self.path), &self.path)?;
+        self.verify(runner, false)?;
+        Ok(hosts)
     }
 
     pub fn list_revision_hosts<R: CommandRunner>(
@@ -145,7 +164,7 @@ impl PreparedSource {
     }
 
     fn revision_ref(&self) -> String {
-        format!("{}?rev={}", git_flake_ref(&self.path), self.head)
+        format!("{}?rev={}", git_flake_ref(&self.path), self.snapshot.head)
     }
 }
 
@@ -229,6 +248,19 @@ pub fn resolve<R: CommandRunner>(
     source: PreparedSource,
     input_names: &[String],
 ) -> Result<Candidate, CandidateError> {
+    if source.protected_lock {
+        if !input_names.is_empty() {
+            return Err(CandidateError::ProtectedLock);
+        }
+        source.verify(runner, false)?;
+        let lock = fs::read(source.path.join("flake.lock"))?;
+        LockGraph::parse(&lock)?.validate_snapshot_inputs()?;
+        return Ok(Candidate {
+            changes: Vec::new(),
+            lock,
+            source,
+        });
+    }
     crate::progress::operation("Resolved", "Resolve flake inputs", || {
         let flake = &source.path;
         let physical_lock = flake.join("flake.lock");
@@ -266,10 +298,10 @@ pub fn resolve<R: CommandRunner>(
         graph.validate_snapshot_inputs()?;
         let changes = original.diff(&graph);
         detection.done();
+        source.verify(runner, false)?;
         if !changes.is_empty() {
             // Input resolution should write only the separate output lock. Check
             // the baseline before replacing the lock in the source used for builds.
-            source.verify(runner, false)?;
             fs::write(&physical_lock, &lock)?;
         } else {
             lock = original_bytes;
@@ -287,49 +319,92 @@ pub fn materialize<R: CommandRunner>(
     flake: &Path,
     head: &str,
 ) -> io::Result<PreparedSource> {
+    prepare(runner, flake, head, None)
+}
+
+pub fn materialize_working<R: CommandRunner>(
+    runner: &R,
+    flake: &Path,
+    baseline: &git::SafetySnapshot,
+) -> io::Result<PreparedSource> {
+    prepare(runner, flake, &baseline.head, Some(baseline))
+}
+
+fn prepare<R: CommandRunner>(
+    runner: &R,
+    flake: &Path,
+    head: &str,
+    baseline: Option<&git::SafetySnapshot>,
+) -> io::Result<PreparedSource> {
     crate::progress::internal("Prepared", "Prepare isolated source", || {
         let temp = tempfile::Builder::new()
             .prefix("nixos-update-source-")
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()?;
         let source = fs::canonicalize(temp.path())?.join("source");
-        for spec in [
-            CommandSpec::new("git")
-                .args([
-                    "-c",
-                    "init.templateDir=/dev/null",
-                    "clone",
-                    "--no-local",
-                    "--no-checkout",
-                    "--",
-                ])
-                .args([flake.as_os_str(), source.as_os_str()])
-                .isolated_git(),
-            CommandSpec::new("git")
-                .args([
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "checkout",
-                    "--detach",
-                    head,
-                ])
-                .cwd(&source)
-                .isolated_git(),
-        ] {
-            let result = runner.run(&spec)?;
-            if result.code != Some(0) {
+        let run = |spec: CommandSpec| -> io::Result<()> {
+            if runner.run(&spec.isolated_git())?.code != Some(0) {
                 return Err(io::Error::other(
-                    "could not materialise the recorded Git commit",
+                    "could not materialise the recorded Git source",
                 ));
             }
+            Ok(())
+        };
+        run(CommandSpec::new("git")
+            .args([
+                "-c",
+                "init.templateDir=/dev/null",
+                "clone",
+                "--no-local",
+                "--no-checkout",
+                "--",
+            ])
+            .args([flake.as_os_str(), source.as_os_str()]))?;
+        let private = || {
+            CommandSpec::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .cwd(&source)
+        };
+        if let Some(start) = baseline.filter(|s| s.source.tracked_dirty) {
+            // Start with an empty worktree. Only validated tracked files are
+            // copied, including newly added files ignored by current rules.
+            run(private().args(["update-ref", "--no-deref", "HEAD", head]))?;
+            // Restaging the working bytes would hide index-only changes
+            // from Nix when the working bytes happen to equal HEAD.
+            let index_info = temp.path().join("index-info");
+            git::copy_working_source(runner, flake, start, &source, &index_info)
+                .map_err(io::Error::other)?;
+            run(private()
+                .args(["update-index", "--info-only", "-z", "--index-info"])
+                .stdin_file(index_info))?;
+        } else {
+            run(private().args(["checkout", "--detach", head]))?;
         }
-        let prepared = PreparedSource {
+        let snapshot = git::safety_snapshot(runner, &source).map_err(io::Error::other)?;
+        if snapshot.head != head
+            || snapshot.branch.is_some()
+            || baseline.is_some_and(|start| {
+                snapshot.source != start.source
+                    || snapshot.index_hash != start.index_hash
+                    || (snapshot.original_lock_id.mode ^ start.original_lock_id.mode) & 0o100 != 0
+                    || snapshot.original_lock_hash != start.original_lock_hash
+            })
+            || (!baseline.is_some_and(|s| s.source.tracked_dirty) && snapshot.source.tracked_dirty)
+        {
+            return Err(io::Error::other(
+                if baseline.is_some_and(|s| s.source.tracked_dirty) {
+                    "private source differs from recorded configuration"
+                } else {
+                    "private checkout does not match recorded Git commit"
+                },
+            ));
+        }
+        Ok(PreparedSource {
             _temp: temp,
             path: source,
-            head: head.to_owned(),
-        };
-        prepared.verify(runner, false)?;
-        Ok(prepared)
+            snapshot,
+            protected_lock: baseline.is_some_and(|s| s.source.lock_dirty),
+        })
     })
 }
 
@@ -396,8 +471,9 @@ pub fn desired_closure<R: CommandRunner>(
     host: &str,
 ) -> Result<PathBuf, BuildError> {
     let source = &candidate.source;
-    source.verify(runner, true).map_err(BuildError::Source)?;
-    candidate.check_lock().map_err(BuildError::Source)?;
+    candidate
+        .verify_source(runner)
+        .map_err(BuildError::Source)?;
     let target = toplevel(&git_flake_ref(&source.path), host).map_err(BuildError::InvalidHost)?;
     let spec = CommandSpec::new("nix")
         .args(["eval", "--raw"])
@@ -405,7 +481,9 @@ pub fn desired_closure<R: CommandRunner>(
         .args([format!("{target}.outPath")])
         .cwd(&source.path);
     let stdout = execute_build(runner, &spec)?;
-    candidate.check_lock().map_err(BuildError::Source)?;
+    candidate
+        .verify_source(runner)
+        .map_err(BuildError::Source)?;
     parse_build_output(&stdout)
 }
 
@@ -431,16 +509,16 @@ pub fn build_candidate<R: CommandRunner>(
     host: &str,
     gc_root: &Path,
 ) -> Result<PathBuf, BuildError> {
-    candidate
-        .source
-        .verify(runner, true)
-        .map_err(BuildError::Source)?;
     let source = &candidate.source.path;
-    candidate.check_lock().map_err(BuildError::Source)?;
+    candidate
+        .verify_source(runner)
+        .map_err(BuildError::Source)?;
     let spec = build_spec(&git_flake_ref(source), source, host, gc_root)
         .map_err(BuildError::InvalidHost)?;
     let stdout = execute_build(runner, &spec)?;
-    candidate.check_lock().map_err(BuildError::Source)?;
+    candidate
+        .verify_source(runner)
+        .map_err(BuildError::Source)?;
     parse_build_output(&stdout)
 }
 
@@ -587,6 +665,50 @@ mod tests {
         git(root, &["add", "flake.nix", "flake.lock"]);
         git(root, &["commit", "-qm", "initial"]);
         git(root, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn working_source_uses_current_tracked_bytes_and_preserves_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        fs::write(repo.join("flake.nix"), "old").unwrap();
+        fs::write(repo.join("flake.lock"), "{}").unwrap();
+        commit_fixture(repo);
+        for file in ["removed", "missing", "mode"] {
+            fs::write(repo.join(file), file).unwrap();
+        }
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "files"]);
+        git(repo, &["rm", "removed"]);
+        fs::remove_file(repo.join("missing")).unwrap();
+        fs::write(repo.join("new.nix"), "staged").unwrap();
+        git(repo, &["add", "new.nix"]);
+        fs::write(repo.join("new.nix"), "working").unwrap();
+        fs::write(repo.join("flake.nix"), "edited").unwrap();
+        fs::write(repo.join("stray"), "excluded").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(repo.join("mode"), fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = crate::command::SystemRunner;
+        let baseline = git::safety_snapshot(&runner, repo).unwrap();
+        let source = materialize_working(&runner, repo, &baseline).unwrap();
+        assert_eq!(source.snapshot.index_hash, baseline.index_hash);
+        assert_eq!(fs::read(source.path.join("new.nix")).unwrap(), b"working");
+        assert_eq!(fs::read(source.path.join("flake.nix")).unwrap(), b"edited");
+        assert_ne!(
+            fs::metadata(source.path.join("mode"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o100,
+            0
+        );
+        for file in ["removed", "missing", "stray"] {
+            assert!(!source.path.join(file).exists());
+        }
+        assert_eq!(git(repo, &["show", ":new.nix"]), "staged");
+        assert_eq!(baseline, git::safety_snapshot(&runner, repo).unwrap());
+        fs::write(source.path.join("new.nix"), "tampered").unwrap();
+        assert!(source.verify(&runner, true).is_err());
     }
 
     #[test]
@@ -841,6 +963,125 @@ mod tests {
         verify_rooted_closure(&local_nix, &clean_output, &clean_root).unwrap();
         assert_ne!(clean_output, second);
     }
+    #[test]
+    #[ignore = "requires real Nix and an isolated writable local store"]
+    fn working_flake_matches_native_git_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(
+            repo.join("flake.nix"),
+            r#"{
+          outputs = { self }: let
+            value = import ./tracked.nix;
+            added = if builtins.pathExists ./module.nix then import ./module.nix else null;
+            revision = self.rev or self.dirtyRev;
+          in {
+            proof = {
+              inherit value added;
+              rev = self.rev or null;
+              shortRev = self.shortRev or null;
+              dirty = self.dirtyRev or null;
+              dirtyShort = self.dirtyShortRev or null;
+              count = self.revCount or null;
+              modified = self.lastModified or null;
+              extra = builtins.pathExists ./extra;
+              source = self.narHash;
+              drvPath = (builtins.derivation {
+                name = "working-source";
+                system = "x86_64-linux";
+                builder = "/bin/false";
+                inherit revision;
+                config = builtins.toJSON { inherit value added; };
+              }).drvPath;
+            };
+          };
+        }"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("flake.lock"),
+            r#"{"version":7,"root":"root","nodes":{"root":{}}}"#,
+        )
+        .unwrap();
+        commit_fixture(&repo);
+        let tracked = repo.join("tracked.nix");
+        fs::write(&tracked, "0").unwrap();
+        git(&repo, &["add", "tracked.nix"]);
+        git(&repo, &["commit", "-qm", "tracked module"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join("extra"), "excluded").unwrap();
+        let runner = crate::command::SystemRunner;
+        let eval = |path: &Path| {
+            let result = runner
+                .run(
+                    &CommandSpec::new("nix")
+                        .args([
+                            "--extra-experimental-features",
+                            "nix-command flakes",
+                            "--offline",
+                            "--store",
+                        ])
+                        .args([format!(
+                            "local?store={0}/store&state={0}/state&log={0}/log",
+                            dir.path().display()
+                        )])
+                        .args(["eval", "--json"])
+                        .args(LOCKED_EVALUATION)
+                        .args([format!("{}#proof", git_flake_ref(path))])
+                        .env("XDG_CACHE_HOME", dir.path().join("cache")),
+                )
+                .unwrap();
+            assert_eq!(
+                result.code,
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+        };
+        let check = |case: &str, value: i32, added: Option<i32>| {
+            let baseline = git::safety_snapshot(&runner, &repo).unwrap();
+            let source = materialize_working(&runner, &repo, &baseline).unwrap();
+            let proof = eval(&source.path);
+            assert_eq!(proof, eval(&repo), "{case}");
+            assert_eq!(proof["value"], value);
+            assert_eq!(proof["added"], serde_json::json!(added));
+            assert_eq!(proof["extra"], false);
+            assert!(proof["source"].is_string() && proof["modified"].is_number());
+            assert_eq!(git::safety_snapshot(&runner, &repo).unwrap(), baseline);
+            proof
+        };
+        let clean = check("clean", 0, None);
+        assert_eq!(clean["rev"], head);
+        assert!(clean["dirty"].is_null());
+        fs::write(&tracked, "1").unwrap();
+        git(&repo, &["add", "tracked.nix"]);
+        let staged = check("staged tracked edit", 1, None);
+        assert!(staged["rev"].is_null());
+        assert_eq!(staged["dirty"], format!("{head}-dirty"));
+        fs::write(&tracked, "2").unwrap();
+        let partial = check("partially staged tracked file", 2, None);
+        assert_eq!(git(&repo, &["show", ":tracked.nix"]), "1");
+        assert_ne!(staged["drvPath"], partial["drvPath"]);
+        fs::write(&tracked, "0").unwrap();
+        check("working bytes restored with a staged edit", 0, None);
+        git(&repo, &["add", "tracked.nix"]);
+        fs::write(repo.join("module.nix"), "3").unwrap();
+        assert_eq!(check("untracked addition", 0, None), clean);
+        git(&repo, &["add", "module.nix"]);
+        let added = check("staged addition only", 0, Some(3));
+        assert_eq!(added["dirty"], staged["dirty"]);
+        fs::write(repo.join("module.nix"), "4").unwrap();
+        let edited = check("partially staged addition", 0, Some(4));
+        assert_ne!(edited["drvPath"], added["drvPath"]);
+        assert_eq!(git(&repo, &["show", ":module.nix"]), "3");
+        git(&repo, &["commit", "-qam", "commit identical working bytes"]);
+        let committed = check("same bytes at clean revision", 0, Some(4));
+        assert_eq!(edited["source"], committed["source"]);
+        assert_ne!(edited["drvPath"], committed["drvPath"]);
+    }
+
     #[test]
     #[ignore = "requires real Nix and an isolated writable local store"]
     fn build_out_link_keeps_the_output_alive_across_gc() {

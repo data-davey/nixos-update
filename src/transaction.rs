@@ -126,6 +126,8 @@ pub struct Journal {
     pub retirement: Option<Retirement>,
     pub schema_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::git::SourceState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub staging_id: Option<FileIdentity>,
     pub transaction_id: String,
     pub repository: PathBuf,
@@ -185,7 +187,7 @@ impl Journal {
     }
 
     pub fn checkout_staging(&self) -> bool {
-        self.schema_version == 5
+        matches!(self.schema_version, 5 | 7)
     }
 
     pub fn staging_name(&self) -> String {
@@ -203,6 +205,7 @@ impl Journal {
 #[derive(Debug, Clone)]
 pub struct JournalStart {
     pub checkout_staging: bool,
+    pub source: crate::git::SourceState,
     pub repository: PathBuf,
     pub original_head: String,
     pub host: String,
@@ -290,7 +293,8 @@ impl JournalStore {
             .as_nanos();
         let journal = Journal {
             retirement: None,
-            schema_version: if start.checkout_staging { 5 } else { 4 },
+            schema_version: if start.checkout_staging { 7 } else { 6 },
+            source: Some(start.source),
             staging_id: None,
             transaction_id: format!("{}-{now}", std::process::id()),
             repository: start.repository,
@@ -354,7 +358,7 @@ impl JournalStore {
                 journal.push_receipt.clone_from(&journal.commit);
             }
         }
-        if !matches!(journal.schema_version, 4 | 5) {
+        if !matches!(journal.schema_version, 4..=7) {
             return Err(JournalError::Corrupt(format!(
                 "unsupported schema version {} for this transaction; preserve and reconcile the journal manually",
                 journal.schema_version
@@ -552,9 +556,18 @@ fn validate_evidence(journal: &Journal) -> Result<(), JournalError> {
     let phase = journal.recovery_from.unwrap_or(previous);
     let flags = &journal.flags;
     let publish = journal.publish();
-    if !matches!(journal.schema_version, 4 | 5)
-        || journal.schema_version == 4 && journal.staging_id.is_some()
-        || journal.schema_version == 5
+    if !matches!(journal.schema_version, 4..=7)
+        || (journal.schema_version >= 6) != journal.source.is_some()
+        || journal.source.as_ref().is_some_and(|source| {
+            !valid_digest(&source.digest)
+                || source.lock_dirty
+                    && (!source.tracked_dirty
+                        || !journal.configuration_only()
+                        || !flags.inputs.is_empty())
+                || source.tracked_dirty && (!flags.no_commit || !flags.no_push || publish.is_some())
+        })
+        || !journal.checkout_staging() && journal.staging_id.is_some()
+        || journal.checkout_staging()
             && !matches!(phase, Prepared | Aborted)
             && journal.staging_id.is_none()
         || journal.staging_id.as_ref().is_some_and(|id| {
@@ -1015,6 +1028,11 @@ mod tests {
     fn start() -> JournalStart {
         JournalStart {
             checkout_staging: false,
+            source: crate::git::SourceState {
+                digest: hash(b"source"),
+                tracked_dirty: false,
+                lock_dirty: false,
+            },
             repository: "/fixture".into(),
             original_head: "a".repeat(40),
             host: "fixture".into(),
@@ -1030,11 +1048,32 @@ mod tests {
     }
 
     #[test]
+    fn source_evidence_required_for_new_schemas_only() {
+        for checkout_staging in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = JournalStore::new(dir.path().join("active"));
+            let mut initial = start();
+            initial.checkout_staging = checkout_staging;
+            let mut journal = store.create(initial, b"old", b"new").unwrap();
+            assert_eq!(journal.schema_version, if checkout_staging { 7 } else { 6 });
+            journal.source.as_mut().unwrap().lock_dirty = true;
+            assert!(validate_evidence(&journal).is_err());
+            journal.source = None;
+            assert!(validate_evidence(&journal).is_err());
+            journal.schema_version -= 2;
+            fs::write(&store.journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+            assert_eq!(store.load().unwrap(), journal);
+            assert_eq!(journal.checkout_staging(), checkout_staging);
+        }
+    }
+
+    #[test]
     fn legacy_push_binding_requires_manual_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let store = JournalStore::new(dir.path().join("active"));
         let journal = store.create(start(), b"old", b"new").unwrap();
         let mut legacy = serde_json::to_value(journal).unwrap();
+        legacy.as_object_mut().unwrap().remove("source");
         legacy.as_object_mut().unwrap().remove("push_target");
         legacy.as_object_mut().unwrap().remove("operation");
         legacy.as_object_mut().unwrap().remove("push_receipt");
@@ -1194,6 +1233,7 @@ mod tests {
             ));
             assert!(store.exists());
         }
+        incomplete.source = None;
         incomplete.schema_version = 3;
         incomplete.operation = None;
         incomplete.push_receipt = None;

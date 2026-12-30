@@ -68,7 +68,7 @@ def test_recovery(phase):
 
         # Both the transaction and the candidate have durable receipts.
         journal=/home/updater/.local/state/nixos-update/active/transaction.json
-        grep -F '"schema_version": 5' "$journal"
+        grep -F '"schema_version": 7' "$journal"
         stage=$(find /home/updater/target/.git -maxdepth 1 -name 'nixos-update-*')
         test "$(stat -c %a "$stage")" = 700
         test "$(stat -c %d "$stage/displaced.lock")" = "$(stat -c %d /home/updater/target/flake.lock)"
@@ -321,3 +321,56 @@ with subtest("Reconcile the selected deployment independently of lock changes"):
 with subtest("Recover publication after its local commit"):
     advance_input("publication marker")
     test_publish_recovery()
+
+with subtest("Activate unstaged, staged and partially staged working configurations"):
+    machine.succeed(r"""
+        set -eu
+        cd /home/updater/target
+        git_target() { runuser -u updater -- git "$@"; }
+        local_update() { su - updater -c 'nixos-update --flake /home/updater/target --host vm'; }
+        profile=/nix/var/nix/profiles/system
+        journal=/home/updater/.local/state/nixos-update/active/transaction.json
+        file=target-configuration.nix
+        head=$(git_target rev-parse HEAD)
+        before=$(sha256sum flake.lock)
+        lock=$(stat -c '%d:%i' flake.lock)
+        git_target branch --unset-upstream
+        for change in unstaged staged partial; do
+            previous=$(readlink -f /run/current-system)
+            runuser -u updater -- sed -i "s/\.text = .* + marker;/.text = \"$change \" + marker;/" "$file"
+            if [ "$change" = staged ]; then git_target add "$file"; fi
+            index=$(git_target ls-files --stage | sha256sum)
+            working=$(sha256sum "$file")
+            if [ "$change" = partial ]; then
+                if su - updater -c 'exec env PATH=/home/updater/interrupt-bin:$PATH NIXOS_UPDATE_VM_INTERRUPT_PHASE=built nixos-update --flake /home/updater/target --host vm'; then
+                    exit 1
+                else
+                    test "$?" -eq 137
+                fi
+                grep -F '"operation": "configuration_only"' "$journal"
+                grep -F '"tracked_dirty": true' "$journal"
+                test "$(readlink -f /run/current-system)" = "$previous"
+                runuser -u updater -- sed -i 's/"partial "/"changed "/' "$file"
+                if su - updater -c 'nixos-update --resume --flake /home/updater/target'; then exit 1; fi
+                test -e "$journal"
+                test "$(readlink -f /run/current-system)" = "$previous"
+                runuser -u updater -- sed -i 's/"changed "/"partial "/' "$file"
+                su - updater -c 'nixos-update --resume --flake /home/updater/target'
+                git_target show ":$file" | grep -F '"staged "'
+            else
+                local_update
+            fi
+            test "$(cat /etc/nixos-update-marker)" = "$change publication marker"
+            test "$(readlink -f /run/current-system)" != "$previous"
+            test "$(readlink -f "$profile")" = "$(readlink -f /run/current-system)"
+            test "$(git_target rev-parse HEAD)" = "$head"
+            test "$(git_target ls-files --stage | sha256sum)" = "$index"
+            test "$(sha256sum "$file")" = "$working"
+            test "$(stat -c '%d:%i' flake.lock)" = "$lock"
+            test "$(sha256sum flake.lock)" = "$before"
+            test ! -e "$journal"
+        done
+        generation=$(readlink "$profile")
+        local_update | grep -F 'already deployed'
+        test "$(readlink "$profile")" = "$generation"
+    """)

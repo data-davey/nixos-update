@@ -203,26 +203,19 @@ fn run(cli: Cli) -> i32 {
         };
     }
     let require_branch = matches!(cli.mode(), cli::Mode::Update | cli::Mode::Publish);
-    let state = match git::preflight(&runner, &canonical_flake, require_branch, cli.pushes()) {
-        Ok(state) => state,
-        Err(error) => {
-            error!("preflight failed: {error}");
-            return 3;
-        }
-    };
-    let baseline =
-        match progress::internal("Recorded", "Snapshot starting revision and lock", || {
-            git::safety_snapshot(&runner, &state.root)
-        }) {
-            Ok(snapshot) => snapshot,
+    let (state, baseline) =
+        match git::preflight(&runner, &canonical_flake, require_branch, cli.pushes()) {
+            Ok(state) => state,
             Err(error) => {
                 error!("preflight failed: {error}");
                 return 3;
             }
         };
-    if baseline.head != state.head || baseline.branch != state.branch {
-        error!("Git changed during preflight");
-        return 9;
+    let dirty = baseline.source.tracked_dirty;
+    let protected = baseline.source.lock_dirty;
+    if dirty && cli.publish {
+        error!("preflight failed: {}", git::PreflightError::Uncommitted);
+        return 3;
     }
     let targets = cli.hosts.join(", ");
     identity::header(
@@ -241,7 +234,34 @@ fn run(cli: Cli) -> i32 {
             &state.head[..state.head.len().min(12)]
         );
     }
-    let source = match nix::materialize(&runner, &state.root, &baseline.head) {
+    if progress::visible() {
+        if dirty {
+            progress::notice(
+                "Git",
+                Style::Muted,
+                format_args!("Local configuration changes"),
+            );
+        }
+        match git::untracked_count(&runner, &state.root) {
+            Ok(0) => (),
+            Ok(count) => progress::notice(
+                "Git",
+                Style::Muted,
+                format_args!("Untracked files excluded ({count}). Use git add for new modules."),
+            ),
+            Err(error) => {
+                error!("preflight failed: {error}");
+                return 3;
+            }
+        }
+    }
+    if progress::verbose() {
+        progress::line(format_args!(
+            "Tracked source SHA-256 (excluding lock): {}",
+            baseline.source.digest
+        ));
+    }
+    let source = match nix::materialize_working(&runner, &state.root, &baseline) {
         Ok(source) => source,
         Err(error) => {
             error!("preflight failed: {error}");
@@ -316,6 +336,7 @@ fn run(cli: Cli) -> i32 {
             .map(|c| c.label.clone())
             .collect();
         s.inputs = Some(match changed {
+            _ if protected => "input refresh skipped (modified flake.lock)".into(),
             0 if candidate.changes.is_empty() => "inputs unchanged".into(),
             0 => "input graph changed".into(),
             1 => "1 input changed".into(),
@@ -323,7 +344,14 @@ fn run(cli: Cli) -> i32 {
         })
     });
     if candidate.changes.is_empty() {
-        if !progress::combined_terminal() || cli.mode() != cli::Mode::Update {
+        if protected {
+            progress::result(
+                "Skipped",
+                Style::Muted,
+                "Inputs: ",
+                format_args!("refresh skipped (using modified flake.lock)"),
+            );
+        } else if !progress::combined_terminal() || cli.mode() != cli::Mode::Update {
             progress::result(
                 "Unchanged",
                 Style::Muted,
@@ -339,13 +367,15 @@ fn run(cli: Cli) -> i32 {
                     "Candidate builds, commit and revision validation skipped"
                 }
             }
-            cli::Mode::BuildOnly => "Candidate builds skipped",
+            cli::Mode::BuildOnly if !dirty => "Candidate builds skipped",
             _ => "",
         };
         if !skipped.is_empty() && progress::visible() {
             progress::notice("Skipped", Style::Muted, format_args!("{skipped}"));
         }
-        if cli.mode() != cli::Mode::Update {
+        if !matches!(cli.mode(), cli::Mode::Update | cli::Mode::DryRun)
+            && !(dirty && cli.build_only)
+        {
             return 0;
         }
     }
@@ -398,8 +428,15 @@ fn run(cli: Cli) -> i32 {
                     return 2;
                 }
             };
+            let commit = if candidate.changes.is_empty() {
+                "retain existing lock"
+            } else if dirty {
+                "leave flake.lock uncommitted (local changes)"
+            } else {
+                "commit flake.lock locally"
+            };
             println!(
-                "Plan: build and activate {}#{host}; commit flake.lock locally; no push",
+                "Plan: build and activate {}#{host} if needed, {commit}, no push",
                 state.root.display()
             );
             0

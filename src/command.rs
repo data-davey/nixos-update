@@ -15,6 +15,7 @@ pub struct CommandSpec {
     pub args: Vec<OsString>,
     pub cwd: Option<PathBuf>,
     isolated_git: bool,
+    stdin_file: Option<PathBuf>,
     internal_log: bool,
     environment: Vec<(OsString, OsString)>,
 }
@@ -26,6 +27,7 @@ impl CommandSpec {
             args: Vec::new(),
             cwd: None,
             isolated_git: false,
+            stdin_file: None,
             internal_log: false,
             environment: Vec::new(),
         }
@@ -40,6 +42,10 @@ impl CommandSpec {
     }
     pub fn cwd(mut self, path: impl Into<PathBuf>) -> Self {
         self.cwd = Some(path.into());
+        self
+    }
+    pub fn stdin_file(mut self, path: PathBuf) -> Self {
+        self.stdin_file = Some(path);
         self
     }
     pub fn isolated_git(mut self) -> Self {
@@ -472,7 +478,11 @@ impl SystemRunner {
 
 impl CommandRunner for SystemRunner {
     fn run(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
-        self.captured(spec, Stdio::null(), false)
+        let stdin = match &spec.stdin_file {
+            Some(path) => Stdio::from(std::fs::File::open(path)?),
+            None => Stdio::null(),
+        };
+        self.captured(spec, stdin, false)
     }
 
     fn run_streamed(&self, spec: &CommandSpec) -> io::Result<CommandOutput> {
