@@ -50,10 +50,10 @@ For the next major update, I'm investigating support for *npins* so that this is
 | --- | --- |
 | Private input resolution | Resolves updates without modifying the live lock file. |
 | Build-first validation | Builds candidate configurations before installing the updated lock. |
-| Configuration-only updates | Detects tracked configuration changes even when flake inputs are unchanged. |
+| Local configuration updates | Build, activate and test configuration changes before committing to Git, even when flake inputs are unchanged. |
 | Local activation | Activates and verifies the selected system. |
 | Multiple hosts | Validates shared input updates against selected configurations before publication. |
-| Git integration | Commits only a changed lock file and optionally pushes the verified revision. |
+| Git integration | Preserves local changes, automatically commits updated lock files when appropriate and optionally pushes the verified revision. |
 | Recovery | Records durable transaction progress so interrupted operations can be resumed. |
 | Terminal experience | Shows live progress, input changes and a concise completion summary. |
 
@@ -202,7 +202,8 @@ The normal update does not ask for confirmation apart from native authentication
 | Update a single input | `nixos-update --input nixpkgs` |
 | Use another configuration repository | `nixos-update --flake ~/nixos-config` |
 | Select the local configuration explicitly | `nixos-update --host workstation` |
-| Activate without committing | `nixos-update --no-commit` |
+| Test uncommitted configuration changes | `nixos-update` |
+| Explicitly prevent automatic commits | `nixos-update --no-commit` |
 | Resume an interrupted transaction | `nixos-update --resume` |
 | Retire a manually reconciled transaction | `nixos-update --retire` |
 
